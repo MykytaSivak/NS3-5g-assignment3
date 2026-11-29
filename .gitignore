@@ -1,0 +1,30 @@
+
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# C++ and CMake
+build/
+cmake-build-*/
+CMakeFiles/
+CMakeCache.txt
+compile_commands.json
+*.o
+*.so
+*.a
+
+# Simulation outputs
+results/
+*.pcap
+*.pcapng
+*.log
+
+# Local editor settings
+.vscode/
+
+# Temporary files
+*.tmp
+*.swp
+*~
