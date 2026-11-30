@@ -12,10 +12,32 @@
 
 using namespace ns3;
 
+// Called when a handover procedure begins
+static void NotifyHandoverStart(uint64_t imsi, uint16_t cellId, uint16_t rnti,
+                                uint16_t targetCellId) {
+  std::cout << "\n[HANDOVER START]"
+            << " Time: " << Simulator::Now().GetSeconds() << " s"
+            << " | IMSI: " << imsi << " | Source cell: " << cellId
+            << " | RNTI: " << rnti << " | Target cell: " << targetCellId
+            << "\n";
+}
+
+// Called after a successful handover
+static void NotifyHandoverEnd(uint64_t imsi, uint16_t cellId, uint16_t rnti) {
+  std::cout << "\n[HANDOVER SUCCESS]"
+            << " Time: " << Simulator::Now().GetSeconds() << " s"
+            << " | IMSI: " << imsi << " | New cell: " << cellId
+            << " | RNTI: " << rnti << "\n";
+}
+
 int main(int argc, char *argv[]) {
   // Simulation parameters
   uint32_t numUes = 5;
   double simTime = 10.0;
+
+  // Mobility parameters
+  bool enableMobility = false;
+  double ueSpeed = 20.0;
 
   // Network geometry
   double interSiteDistance = 300.0;
@@ -46,6 +68,10 @@ int main(int argc, char *argv[]) {
 
   cmd.AddValue("numerologyBwp1", "Numerology of BWP 1", numerologyBwp1);
 
+  cmd.AddValue("enableMobility", "Enable movement and automatic handover",
+               enableMobility);
+  cmd.AddValue("ueSpeed", "Moving UE speed in m/s", ueSpeed);
+
   cmd.Parse(argc, argv);
 
   // Reproducible random number generation
@@ -66,11 +92,70 @@ int main(int argc, char *argv[]) {
   scenario.SetUtNumber(numUes);
 
   scenario.AssignStreams(1);
-  scenario.CreateScenario();
+  if (enableMobility) {
+    NS_ABORT_MSG_IF(numUes < 5,
+                    "Mobility experiment requires at least five UEs");
+
+    NS_ABORT_MSG_IF(ueSpeed <= 0.0, "UE speed must be positive");
+
+    // Request constant-velocity mobility models.
+    // Actual velocities are configured below.
+    scenario.CreateScenarioWithMobility(Vector(1.0, 0.0, 0.0),
+                                        Vector(1.0, 0.0, 0.0), 0.0);
+  } else {
+    scenario.CreateScenario();
+  }
 
   // Retrieve base stations and user devices
   NodeContainer gnbNodes = scenario.GetBaseStations();
   NodeContainer ueNodes = scenario.GetUserTerminals();
+
+  // =====================================================
+  // UE mobility configuration
+  // =====================================================
+
+  if (enableMobility) {
+    // Initially keep every UE stationary
+    for (uint32_t i = 0; i < ueNodes.GetN(); ++i) {
+      auto mobility =
+          ueNodes.Get(i)->GetObject<ConstantVelocityMobilityModel>();
+
+      NS_ABORT_MSG_IF(!mobility, "Mobility model not found");
+
+      mobility->SetVelocity(Vector(0.0, 0.0, 0.0));
+    }
+
+    // Select UE 4 as the moving user
+    auto movingMobility =
+        ueNodes.Get(4)->GetObject<ConstantVelocityMobilityModel>();
+
+    Vector start = movingMobility->GetPosition();
+
+    // Move towards the central base station
+    Vector target = gnbNodes.Get(0)->GetObject<MobilityModel>()->GetPosition();
+
+    double dx = target.x - start.x;
+    double dy = target.y - start.y;
+
+    double distance = std::hypot(dx, dy);
+
+    NS_ABORT_MSG_IF(distance <= 0.0, "Invalid mobility trajectory");
+
+    Vector velocity(ueSpeed * dx / distance, ueSpeed * dy / distance, 0.0);
+
+    // Stop before reaching the base station itself
+    double travelTime = 0.85 * distance / ueSpeed;
+
+    Simulator::Schedule(Seconds(1.0), [movingMobility, velocity]() {
+      movingMobility->SetVelocity(velocity);
+      std::cout << "\n[MOBILITY] UE 4 started moving\n";
+    });
+
+    Simulator::Schedule(Seconds(1.0 + travelTime), [movingMobility]() {
+      movingMobility->SetVelocity(Vector(0.0, 0.0, 0.0));
+      std::cout << "\n[MOBILITY] UE 4 stopped moving\n";
+    });
+  }
 
   // =====================================================
   // NR radio configuration
@@ -89,6 +174,15 @@ int main(int argc, char *argv[]) {
 
   nrHelper->SetEpcHelper(epcHelper);
   nrHelper->SetBeamformingHelper(beamformingHelper);
+
+  if (enableMobility) {
+    nrHelper->SetHandoverAlgorithmType("ns3::NrA3RsrpHandoverAlgorithm");
+
+    nrHelper->SetHandoverAlgorithmAttribute("Hysteresis", DoubleValue(1.5));
+
+    nrHelper->SetHandoverAlgorithmAttribute("TimeToTrigger",
+                                            TimeValue(MilliSeconds(128)));
+  }
 
   // Configure the 3GPP Urban Macro propagation channel
   channelHelper->ConfigureFactories("UMa", "Default", "ThreeGpp");
@@ -173,6 +267,30 @@ int main(int argc, char *argv[]) {
       epcHelper->AssignUeIpv4Address(ueDevices);
 
   // Request initial attachment to the closest gNodeB
+  if (enableMobility) {
+    nrHelper->AddX2Interface(gnbNodes);
+  }
+
+  // Connect handover trace callbacks
+  if (enableMobility) {
+    for (uint32_t i = 0; i < ueDevices.GetN(); ++i) {
+      auto ue = DynamicCast<NrUeNetDevice>(ueDevices.Get(i));
+
+      auto rrc = ue->GetRrc();
+
+      bool startTrace = rrc->TraceConnectWithoutContext(
+          "HandoverStart", MakeCallback(&NotifyHandoverStart));
+
+      bool endTrace = rrc->TraceConnectWithoutContext(
+          "HandoverEndOk", MakeCallback(&NotifyHandoverEnd));
+
+      NS_ABORT_MSG_IF(!startTrace || !endTrace,
+                      "Failed to connect handover traces");
+
+      std::cout << "UE " << i << " | IMSI: " << ue->GetImsi() << "\n";
+    }
+  }
+
   nrHelper->AttachToClosestGnb(ueDevices, gnbDevices);
 
   // =====================================================
@@ -183,7 +301,7 @@ int main(int argc, char *argv[]) {
                   "Baseline traffic test requires simTime >= 1 second");
 
   uint32_t packetSize = 1000;
-  uint32_t maxPackets = 50;
+  uint32_t maxPackets = enableMobility ? 1000000 : 50;
   Time packetInterval = MilliSeconds(10);
 
   ApplicationContainer serverApps;
@@ -213,7 +331,7 @@ int main(int argc, char *argv[]) {
   serverApps.Start(Seconds(0.1));
   clientApps.Start(Seconds(0.2));
 
-  clientApps.Stop(Seconds(0.8));
+  clientApps.Stop(Seconds(enableMobility ? simTime - 0.2 : 0.8));
   serverApps.Stop(Seconds(simTime));
 
   // Install FlowMonitor on communication endpoints
@@ -277,6 +395,27 @@ int main(int argc, char *argv[]) {
   }
 
   // Execute the simulation
+
+  // Periodically monitor the moving UE
+  if (enableMobility) {
+    auto mobility = ueNodes.Get(4)->GetObject<MobilityModel>();
+
+    auto ue = DynamicCast<NrUeNetDevice>(ueDevices.Get(4));
+
+    auto rrc = ue->GetRrc();
+
+    for (double t = 0.5; t < simTime; t += 0.5) {
+      Simulator::Schedule(Seconds(t), [mobility, rrc]() {
+        Vector pos = mobility->GetPosition();
+
+        std::cout << "[UE 4]"
+                  << " Time: " << Simulator::Now().GetSeconds()
+                  << " s | Position: " << pos << " | Cell: " << rrc->GetCellId()
+                  << " | RRC state: " << rrc->GetState() << "\n";
+      });
+    }
+  }
+
   Simulator::Stop(Seconds(simTime));
   Simulator::Run();
 
@@ -350,8 +489,9 @@ int main(int argc, char *argv[]) {
   }
 
   // Save detailed flow statistics
-  monitor->SerializeToXmlFile("baseline-flowmon.xml", true, true);
-
+  monitor->SerializeToXmlFile(enableMobility ? "mobility-flowmon.xml"
+                                             : "baseline-flowmon.xml",
+                              true, true);
   Simulator::Destroy();
 
   std::cout << "\nSimulation completed successfully.\n";
