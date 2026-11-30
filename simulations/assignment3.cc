@@ -1,5 +1,7 @@
 #include "ns3/antenna-module.h"
+#include "ns3/applications-module.h"
 #include "ns3/core-module.h"
+#include "ns3/flow-monitor-module.h"
 #include "ns3/internet-module.h"
 #include "ns3/mobility-module.h"
 #include "ns3/network-module.h"
@@ -173,6 +175,56 @@ int main(int argc, char *argv[]) {
   // Request initial attachment to the closest gNodeB
   nrHelper->AttachToClosestGnb(ueDevices, gnbDevices);
 
+  // =====================================================
+  // Baseline UDP traffic
+  // =====================================================
+
+  NS_ABORT_MSG_IF(simTime < 1.0,
+                  "Baseline traffic test requires simTime >= 1 second");
+
+  uint32_t packetSize = 1000;
+  uint32_t maxPackets = 50;
+  Time packetInterval = MilliSeconds(10);
+
+  ApplicationContainer serverApps;
+  ApplicationContainer clientApps;
+
+  // Create one downlink UDP flow for each UE
+  for (uint32_t i = 0; i < ueNodes.GetN(); ++i) {
+    uint16_t port = 5000 + i;
+
+    // UDP receiver installed on the UE
+    UdpServerHelper server(port);
+    serverApps.Add(server.Install(ueNodes.Get(i)));
+
+    // UDP transmitter installed on the remote host
+    UdpClientHelper client(ueInterfaces.GetAddress(i), port);
+
+    client.SetAttribute("PacketSize", UintegerValue(packetSize));
+
+    client.SetAttribute("MaxPackets", UintegerValue(maxPackets));
+
+    client.SetAttribute("Interval", TimeValue(packetInterval));
+
+    clientApps.Add(client.Install(remoteHost));
+  }
+
+  // Start receivers before transmitters
+  serverApps.Start(Seconds(0.1));
+  clientApps.Start(Seconds(0.2));
+
+  clientApps.Stop(Seconds(0.8));
+  serverApps.Stop(Seconds(simTime));
+
+  // Install FlowMonitor on communication endpoints
+  FlowMonitorHelper flowMonitorHelper;
+
+  NodeContainer endpointNodes;
+  endpointNodes.Add(remoteHost);
+  endpointNodes.Add(ueNodes);
+
+  Ptr<FlowMonitor> monitor = flowMonitorHelper.Install(endpointNodes);
+
   // Print radio configuration
   std::cout << "\n=== NR Radio Configuration ===\n";
 
@@ -243,6 +295,62 @@ int main(int argc, char *argv[]) {
               << " | Status: " << (connected ? "CONNECTED" : "NOT CONNECTED")
               << "\n";
   }
+
+  // =====================================================
+  // End-to-end flow statistics
+  // =====================================================
+
+  monitor->CheckForLostPackets();
+
+  Ptr<Ipv4FlowClassifier> classifier =
+      DynamicCast<Ipv4FlowClassifier>(flowMonitorHelper.GetClassifier());
+
+  auto flowStats = monitor->GetFlowStats();
+
+  std::cout << "\n=== UDP Performance Results ===\n";
+
+  for (const auto &[flowId, stats] : flowStats) {
+    auto tuple = classifier->FindFlow(flowId);
+
+    // Include only our UDP test flows
+    if (tuple.protocol != 17 || tuple.sourceAddress != remoteHostAddress ||
+        tuple.destinationPort < 5000 ||
+        tuple.destinationPort >= 5000 + ueNodes.GetN()) {
+      continue;
+    }
+
+    uint32_t ueId = tuple.destinationPort - 5000;
+
+    double lossPercent = 0.0;
+
+    if (stats.txPackets > 0) {
+      lossPercent =
+          100.0 * (stats.txPackets - stats.rxPackets) / stats.txPackets;
+    }
+
+    std::cout << "\nUE " << ueId << "\n";
+    std::cout << "Destination: " << tuple.destinationAddress << "\n";
+
+    std::cout << "Tx packets: " << stats.txPackets << "\n";
+
+    std::cout << "Rx packets: " << stats.rxPackets << "\n";
+
+    std::cout << "Unreceived packets: " << stats.txPackets - stats.rxPackets
+              << "\n";
+
+    std::cout << "Unreceived percentage: " << lossPercent << " %\n";
+
+    if (stats.rxPackets > 0) {
+      double meanDelay = stats.delaySum.GetSeconds() * 1000.0 / stats.rxPackets;
+
+      std::cout << "Mean delay: " << meanDelay << " ms\n";
+    } else {
+      std::cout << "Mean delay: N/A\n";
+    }
+  }
+
+  // Save detailed flow statistics
+  monitor->SerializeToXmlFile("baseline-flowmon.xml", true, true);
 
   Simulator::Destroy();
 
