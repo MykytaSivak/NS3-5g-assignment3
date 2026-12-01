@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Analyze stationary assignment3 runs, including the shared-BWP experiment."""
+"""Analyze assignment3 stationary, shared-BWP, and mobile runs."""
 
 import argparse
 from pathlib import Path
@@ -20,16 +20,52 @@ LOAD_PACKET_BYTES = 1200  # UdpClient PacketSize, including SeqTsHeader
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('results_dir', nargs='?', type=Path,
                     default=WORKSPACE / 'results' / 'mixed-layer-test')
-parser.add_argument('--saturation', action='store_true',
-                    help='Use the verified shared-cell stationary UE mapping')
+mode = parser.add_mutually_exclusive_group()
+mode.add_argument('--saturation', action='store_true',
+                  help='Use the verified shared-cell stationary UE mapping')
+mode.add_argument('--mobility', action='store_true',
+                  help='Derive UE identities from all successful access events')
 args = parser.parse_args()
 results = args.results_dir.resolve()
 plots = results / 'plots'
 plots.mkdir(parents=True, exist_ok=True)
 
-# Mapping verified from the RRC output. Not valid for mobility runs.
-ue_map = { (1, 1): 0, (2, 1): 1, (4, 1): 3, (5, 1): 4 }
-ue_map[(1, 2) if args.saturation else (3, 1)] = 2
+def mobility_mapping():
+    # Successful access is recorded on initial attachment and on handover.
+    # A (cell, RNTI) pair may persist in traces after a handover, so retain
+    # historical pairs, provided they are never assigned to different UEs.
+    events = pd.read_csv(results / 'random-access-events.csv')
+    required = {'time_s', 'ue_id', 'imsi', 'cell_id', 'rnti', 'event'}
+    if not required.issubset(events.columns):
+        raise ValueError('Missing random access event columns')
+    identities = events.loc[events.event.isin([
+        'random_access_success', 'connection_established']),
+        ['time_s', 'ue_id', 'imsi', 'cell_id', 'rnti']].copy()
+    if identities.empty or identities.isna().any().any():
+        raise ValueError('Missing successful access identity information')
+    if (identities.rnti <= 0).any() or (identities.rnti >= 65535).any():
+        raise ValueError('Invalid connected UE RNTI in access events')
+    if set(identities.ue_id) != set(range(5)):
+        raise ValueError('Expected access records for all five UEs')
+    if (identities.groupby('ue_id').imsi.nunique() != 1).any() or (identities.groupby('imsi').ue_id.nunique() != 1).any():
+        raise ValueError('Inconsistent UE/IMSI mapping')
+    if (identities.groupby(['cell_id', 'rnti']).ue_id.nunique() > 1).any():
+        raise ValueError('Cell/RNTI pair reused across UEs; time-aware attribution required')
+    pairs = identities.sort_values('time_s').drop_duplicates(['cell_id', 'rnti'])
+    pairs = pairs.rename(columns={'time_s': 'first_observed_s'})
+    pairs.to_csv(results / 'ue-identity-map.csv', index=False)
+    print('\n=== UE identity mapping (all observed attachments) ===\n')
+    print(pairs.to_string(index=False))
+    return {(int(row.cell_id), int(row.rnti)): int(row.ue_id)
+            for row in pairs.itertuples(index=False)}
+
+
+if args.mobility:
+    ue_map = mobility_mapping()
+else:
+    # Verified mappings for the original stationary experiment configurations.
+    ue_map = {(1, 1): 0, (2, 1): 1, (4, 1): 3, (5, 1): 4}
+    ue_map[(1, 2) if args.saturation else (3, 1)] = 2
 app = pd.read_csv(results / 'application-throughput.csv')
 if set(app.ue_id) != set(range(5)) or len(app) != 5:
     raise ValueError('Expected exactly one application summary per UE 0–4')
@@ -170,8 +206,9 @@ plt.rcParams.update({'figure.figsize':(10,6),'font.size':11,'axes.grid':True,
 def save_plot(filename):
     plt.tight_layout()
     plt.savefig(plots / filename, dpi=300)
+    plt.savefig(plots / Path(filename).with_suffix('.pdf'))
     plt.close()
-    print(f'Saved: {filename}')
+    print(f'Saved: {filename} and .pdf')
 
 
 x = np.arange(len(summary))
