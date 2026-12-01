@@ -6,6 +6,7 @@
 #include "ns3/mobility-module.h"
 #include "ns3/network-module.h"
 #include "ns3/nr-module.h"
+#include "ns3/nr-radio-environment-map-helper.h"
 #include "ns3/point-to-point-module.h"
 #include "ns3/sfnsf.h"
 #include "ns3/traffic-generator-helper.h"
@@ -157,6 +158,13 @@ int main(int argc, char *argv[]) {
   bool enableDelayTraces = false;
   double delayInterval = 0.1;
 
+  // Standalone downlink radio environment map
+  bool enableRem = false;
+  uint32_t remBwp = 0;
+  uint32_t remRes = 12;
+  uint32_t remIterations = 1;
+  double remHeight = 1.5;
+
   // Command-line arguments
   CommandLine cmd(__FILE__);
 
@@ -220,7 +228,36 @@ int main(int argc, char *argv[]) {
   cmd.AddValue("delayInterval", "Delay sampling interval in seconds",
                delayInterval);
 
+  cmd.AddValue("enableRem", "Generate a standalone downlink coverage REM",
+               enableRem);
+  cmd.AddValue("remBwp", "Bandwidth part used for the REM", remBwp);
+  cmd.AddValue("remRes", "Grid resolution per axis (helper intervals)", remRes);
+  cmd.AddValue("remIterations", "Channel realizations per REM point",
+               remIterations);
+  cmd.AddValue("remHeight", "REM receiver height in meters", remHeight);
+
   cmd.Parse(argc, argv);
+
+  if (enableRem) {
+    NS_ABORT_MSG_IF(
+        enableMobility || enableMixedTraffic || enableSaturation ||
+            enableAccessTraces || enableLayerTraces || enablePcap ||
+            enableDelayTraces,
+        "REM is a separate mode; disable traffic experiments and traces");
+    NS_ABORT_MSG_IF(remBwp > 1, "Invalid REM bandwidth part");
+    NS_ABORT_MSG_IF(remRes < 2 || remRes > 200,
+                    "REM resolution must be between 2 and 200");
+    NS_ABORT_MSG_IF(remIterations < 1 || remIterations > 100,
+                    "REM iterations must be between 1 and 100");
+    NS_ABORT_MSG_IF(!std::isfinite(remHeight) || remHeight < 1.5 ||
+                        remHeight > 22.5,
+                    "Use a UMa receiver height between 1.5 and 22.5 m");
+    NS_ABORT_MSG_IF(!std::isfinite(interSiteDistance) ||
+                        interSiteDistance <= 0.0,
+                    "REM requires positive finite inter-site distance");
+    NS_ABORT_MSG_IF(numUes == 0 || !std::isfinite(simTime) || simTime < 1.0,
+                    "REM requires at least one UE and simTime >= 1 second");
+  }
 
   NS_ABORT_MSG_IF(enableDelayTraces &&
                       (!std::isfinite(delayInterval) || delayInterval <= 0.0),
@@ -646,6 +683,84 @@ int main(int argc, char *argv[]) {
   }
 
   nrHelper->AttachToClosestGnb(ueDevices, gnbDevices);
+
+  // =====================================================
+  // Standalone radio environment map (REM)
+  // =====================================================
+  // The REM helper stops the simulator on completion. Run it before
+  // installing traffic applications so it cannot truncate a traffic test.
+  if (enableRem) {
+    const std::string tag = "assignment3-bwp" + std::to_string(remBwp);
+    const double extent = 1.5 * interSiteDistance;
+    Ptr<NrRadioEnvironmentMapHelper> remHelper =
+        CreateObject<NrRadioEnvironmentMapHelper>();
+
+    remHelper->SetSimTag(tag);
+    remHelper->SetRemMode(NrRadioEnvironmentMapHelper::COVERAGE_AREA);
+    remHelper->SetMinX(-extent);
+    remHelper->SetMaxX(extent);
+    remHelper->SetMinY(-extent);
+    remHelper->SetMaxY(extent);
+    remHelper->SetResX(static_cast<uint16_t>(remRes));
+    remHelper->SetResY(static_cast<uint16_t>(remRes));
+    remHelper->SetZ(remHeight);
+    remHelper->SetNumOfItToAverage(static_cast<uint16_t>(remIterations));
+    remHelper->SetInstallationDelay(MilliSeconds(100));
+
+    // Export actual node positions for plotting, without parsing gnuplot
+    // labels.
+    std::ofstream positions("rem-positions.csv");
+    NS_ABORT_MSG_IF(!positions.is_open(), "Cannot open REM positions file");
+    positions << std::setprecision(10);
+    positions << "node_type,node_index,x_m,y_m,z_m\n";
+    for (uint32_t i = 0; i < gnbNodes.GetN(); ++i) {
+      Vector p = gnbNodes.Get(i)->GetObject<MobilityModel>()->GetPosition();
+      positions << "gNB," << i << "," << p.x << "," << p.y << "," << p.z
+                << "\n";
+    }
+    for (uint32_t i = 0; i < ueNodes.GetN(); ++i) {
+      Vector p = ueNodes.Get(i)->GetObject<MobilityModel>()->GetPosition();
+      positions << "UE," << i << "," << p.x << "," << p.y << "," << p.z << "\n";
+    }
+    positions.close();
+
+    std::cout << "\n=== Downlink REM configuration ===\n"
+              << "Mode: CoverageArea\n"
+              << "BWP: " << remBwp << "\n"
+              << "Grid bounds: " << -extent << " to " << extent << " m\n"
+              << "Resolution parameter: " << remRes << " per axis\n"
+              << "Receiver height: " << remHeight << " m\n"
+              << "Iterations per point: " << remIterations << "\n"
+              << "Transmitters: " << gnbDevices.GetN() << "\n"
+              << "Output: nr-rem-" << tag << ".out\n";
+
+    // All gNBs are transmitters; UE 0 provides the receiver configuration.
+    remHelper->CreateRem(gnbDevices, ueDevices.Get(0),
+                         static_cast<uint8_t>(remBwp));
+    Simulator::Stop(Seconds(simTime));
+    Simulator::Run();
+    std::cout << "[REM] Simulator stopped at " << Simulator::Now().GetSeconds()
+              << " s\n";
+    Simulator::Destroy();
+
+    std::ifstream mapFile("nr-rem-" + tag + ".out");
+    NS_ABORT_MSG_IF(!mapFile.is_open() ||
+                        mapFile.peek() == std::ifstream::traits_type::eof(),
+                    "REM output missing or empty");
+
+    std::ofstream config("rem-config.csv");
+    NS_ABORT_MSG_IF(!config.is_open(), "Cannot open REM configuration file");
+    config << std::setprecision(10);
+    config
+        << "bwp,resolution,iterations,height_m,x_min_m,x_max_m,y_min_m,y_max_m,"
+        << "frequency_hz,bandwidth_hz,tx_power_per_bwp_dbm\n";
+    config << remBwp << "," << remRes << "," << remIterations << ","
+           << remHeight << "," << -extent << "," << extent << "," << -extent
+           << "," << extent << "," << centralFrequency << "," << bandwidth
+           << "," << txPowerPerBwp << "\n";
+    std::cout << "\nREM generation completed successfully.\n";
+    return 0;
+  }
 
   // =====================================================
   // Baseline UDP traffic
