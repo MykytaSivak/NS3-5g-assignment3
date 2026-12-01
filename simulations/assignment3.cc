@@ -39,6 +39,10 @@ int main(int argc, char *argv[]) {
   bool enableMobility = false;
   double ueSpeed = 20.0;
 
+  // Handover parameters
+  double handoverHysteresis = 1.5;
+  uint32_t handoverTttMs = 128;
+
   // Network geometry
   double interSiteDistance = 300.0;
 
@@ -54,6 +58,7 @@ int main(int argc, char *argv[]) {
   CommandLine cmd(__FILE__);
 
   cmd.AddValue("numUes", "Number of user devices", numUes);
+
   cmd.AddValue("simTime", "Simulation duration in seconds", simTime);
 
   cmd.AddValue("isd", "Inter-site distance in meters", interSiteDistance);
@@ -71,6 +76,12 @@ int main(int argc, char *argv[]) {
   cmd.AddValue("enableMobility", "Enable movement and automatic handover",
                enableMobility);
   cmd.AddValue("ueSpeed", "Moving UE speed in m/s", ueSpeed);
+
+  cmd.AddValue("handoverHysteresis", "A3 handover hysteresis in dB",
+               handoverHysteresis);
+
+  cmd.AddValue("handoverTttMs", "Handover time to trigger in milliseconds",
+               handoverTttMs);
 
   cmd.Parse(argc, argv);
 
@@ -178,10 +189,11 @@ int main(int argc, char *argv[]) {
   if (enableMobility) {
     nrHelper->SetHandoverAlgorithmType("ns3::NrA3RsrpHandoverAlgorithm");
 
-    nrHelper->SetHandoverAlgorithmAttribute("Hysteresis", DoubleValue(1.5));
+    nrHelper->SetHandoverAlgorithmAttribute("Hysteresis",
+                                            DoubleValue(handoverHysteresis));
 
-    nrHelper->SetHandoverAlgorithmAttribute("TimeToTrigger",
-                                            TimeValue(MilliSeconds(128)));
+    nrHelper->SetHandoverAlgorithmAttribute(
+        "TimeToTrigger", TimeValue(MilliSeconds(handoverTttMs)));
   }
 
   // Configure the 3GPP Urban Macro propagation channel
