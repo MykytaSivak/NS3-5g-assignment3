@@ -1,5 +1,6 @@
 #include "ns3/antenna-module.h"
 #include "ns3/applications-module.h"
+#include "ns3/buildings-module.h"
 #include "ns3/core-module.h"
 #include "ns3/flow-monitor-module.h"
 #include "ns3/internet-module.h"
@@ -9,6 +10,8 @@
 #include "ns3/nr-radio-environment-map-helper.h"
 #include "ns3/point-to-point-module.h"
 #include "ns3/sfnsf.h"
+#include "ns3/spectrum-channel.h"
+#include "ns3/three-gpp-propagation-loss-model.h"
 #include "ns3/traffic-generator-helper.h"
 #include "ns3/traffic-generator-ngmn-video.h"
 
@@ -163,6 +166,11 @@ int main(int argc, char *argv[]) {
   bool enableDelayTraces = false;
   double delayInterval = 0.1;
 
+  // Controlled obstacle experiment: keep the condition model fixed in both
+  // runs.
+  bool buildingAware = false;
+  bool enableObstacles = false;
+
   // Standalone downlink radio environment map
   bool enableRem = false;
   uint32_t remBwp = 0;
@@ -241,6 +249,13 @@ int main(int argc, char *argv[]) {
   cmd.AddValue("delayInterval", "Delay sampling interval in seconds",
                delayInterval);
 
+  cmd.AddValue("buildingAware",
+               "Use geometry-based building channel conditions in REM mode",
+               buildingAware);
+  cmd.AddValue("enableObstacles",
+               "Add the reference building in building-aware REM mode",
+               enableObstacles);
+
   cmd.AddValue("enableRem", "Generate a standalone downlink coverage REM",
                enableRem);
   cmd.AddValue("remBwp", "Bandwidth part used for the REM", remBwp);
@@ -250,6 +265,13 @@ int main(int argc, char *argv[]) {
   cmd.AddValue("remHeight", "REM receiver height in meters", remHeight);
 
   cmd.Parse(argc, argv);
+
+  NS_ABORT_MSG_IF(enableObstacles && !buildingAware,
+                  "Obstacles require --buildingAware=1");
+  NS_ABORT_MSG_IF(buildingAware && !enableRem,
+                  "The controlled building experiment requires REM mode");
+  NS_ABORT_MSG_IF(buildingAware && std::abs(interSiteDistance - 300.0) > 1e-6,
+                  "The fixed building layout requires --isd=300");
 
   if (enableRem) {
     NS_ABORT_MSG_IF(
@@ -347,6 +369,29 @@ int main(int argc, char *argv[]) {
   // Retrieve base stations and user devices
   NodeContainer gnbNodes = scenario.GetBaseStations();
   NodeContainer ueNodes = scenario.GetUserTerminals();
+
+  // One fixed office building east of the central gNB. The empty-building
+  // control uses the same deterministic condition model and node geometry.
+  if (buildingAware) {
+    std::ofstream buildings("obstacle-buildings.csv");
+    NS_ABORT_MSG_IF(!buildings.is_open(), "Cannot open obstacle geometry file");
+    buildings
+        << "building_id,x_min_m,x_max_m,y_min_m,y_max_m,z_min_m,z_max_m\n";
+    if (enableObstacles) {
+      Ptr<Building> building = CreateObject<Building>();
+      building->SetBoundaries(Box(45.0, 105.0, -25.0, 25.0, 0.0, 24.0));
+      building->SetBuildingType(Building::Office);
+      building->SetExtWallsType(Building::ConcreteWithWindows);
+      building->SetNFloors(8);
+      building->SetNRoomsX(3);
+      building->SetNRoomsY(3);
+      buildings << "0,45,105,-25,25,0,24\n";
+    }
+    BuildingsHelper::Install(gnbNodes);
+    BuildingsHelper::Install(ueNodes);
+    std::cout << "[BUILDINGS] Geometry-based conditions | Buildings: "
+              << (enableObstacles ? 1 : 0) << "\n";
+  }
 
   // Place UE 2 near UE 0 for shared-cell competition.
   if (enableSaturation) {
@@ -455,12 +500,17 @@ int main(int argc, char *argv[]) {
   }
 
   // Configure the 3GPP Urban Macro propagation channel
-  channelHelper->ConfigureFactories("UMa", "Default", "ThreeGpp");
+  channelHelper->ConfigureFactories(
+      "UMa", buildingAware ? "Buildings" : "Default", "ThreeGpp");
 
   channelHelper->SetPathlossAttribute("ShadowingEnabled", BooleanValue(true));
 
-  channelHelper->SetChannelConditionModelAttribute(
-      "UpdatePeriod", TimeValue(MilliSeconds(100)));
+  // UpdatePeriod belongs to the stochastic channel condition model, not to
+  // BuildingsChannelConditionModel, which evaluates the geometry directly.
+  if (!buildingAware) {
+    channelHelper->SetChannelConditionModelAttribute(
+        "UpdatePeriod", TimeValue(MilliSeconds(100)));
+  }
 
   // Configure ideal beamforming
   beamformingHelper->SetAttribute(
@@ -838,6 +888,58 @@ int main(int argc, char *argv[]) {
     Simulator::Run();
     std::cout << "[REM] Simulator stopped at " << Simulator::Now().GetSeconds()
               << " s\n";
+    // After the REM has finished, verify the actual installed condition model
+    // and measure a separate shadowing-disabled UMa link at two outdoor probes.
+    // Creating this diagnostic after the map avoids changing its RNG sequence.
+    if (buildingAware) {
+      auto phy =
+          NrHelper::GetGnbPhy(gnbDevices.Get(0), static_cast<uint8_t>(remBwp));
+      auto actualLoss = DynamicCast<ThreeGppPropagationLossModel>(
+          phy->GetSpectrumPhy()
+              ->GetSpectrumChannel()
+              ->GetPropagationLossModel());
+      NS_ABORT_MSG_IF(!actualLoss, "Expected a 3GPP propagation model");
+      auto condition = actualLoss->GetChannelConditionModel();
+      NS_ABORT_MSG_IF(
+          !DynamicCast<BuildingsChannelConditionModel>(condition),
+          "Building-aware channel condition model was not installed");
+      auto diagnosticLoss = CreateObject<ThreeGppUmaPropagationLossModel>();
+      diagnosticLoss->SetFrequency(actualLoss->GetFrequency());
+      diagnosticLoss->SetAttribute("ShadowingEnabled", BooleanValue(false));
+      diagnosticLoss->SetChannelConditionModel(condition);
+      diagnosticLoss->AssignStreams(100000);
+
+      std::ofstream probes("obstacle-link-probes.csv");
+      NS_ABORT_MSG_IF(!probes.is_open(), "Cannot open obstacle probe file");
+      probes << std::setprecision(10)
+             << "probe,gnb_id,x_m,y_m,z_m,frequency_hz,condition,pathloss_db\n";
+      auto tx = gnbNodes.Get(0)->GetObject<MobilityModel>();
+      for (const bool east : {true, false}) {
+        const char *name = east ? "east" : "west";
+        Vector position(east ? 150.0 : -150.0, 0.0, 1.5);
+        auto probeNode = CreateObject<Node>();
+        auto rx = CreateObject<ConstantPositionMobilityModel>();
+        probeNode->AggregateObject(rx);
+        rx->SetPosition(position);
+        auto info = CreateObject<MobilityBuildingInfo>();
+        rx->AggregateObject(info);
+        info->MakeConsistent(rx);
+        auto state = condition->GetChannelCondition(tx, rx);
+        NS_ABORT_MSG_IF(!state->IsO2o(),
+                        "Diagnostic probes must remain outdoor");
+        const bool los = state->IsLos();
+        NS_ABORT_MSG_IF(los != !(enableObstacles && east),
+                        "Unexpected geometry-based probe condition");
+        const double loss = -diagnosticLoss->CalcRxPower(0.0, tx, rx);
+        NS_ABORT_MSG_IF(!std::isfinite(loss), "Invalid probe pathloss");
+        probes << name << ",0," << position.x << "," << position.y << ","
+               << position.z << "," << actualLoss->GetFrequency() << ","
+               << (los ? "LOS" : "NLOS") << "," << loss << "\n";
+        std::cout << "[OBSTACLE PROBE] " << name << " | "
+                  << (los ? "LOS" : "NLOS")
+                  << " | UMa pathloss (no shadowing): " << loss << " dB\n";
+      }
+    }
     Simulator::Destroy();
 
     std::ifstream mapFile("nr-rem-" + tag + ".out");
@@ -850,11 +952,14 @@ int main(int argc, char *argv[]) {
     config << std::setprecision(10);
     config
         << "bwp,resolution,iterations,height_m,x_min_m,x_max_m,y_min_m,y_max_m,"
-        << "frequency_hz,bandwidth_hz,tx_power_per_bwp_dbm\n";
+        << "frequency_hz,bandwidth_hz,tx_power_per_bwp_dbm,"
+        << "channel_condition,obstacles_enabled,rng_seed,rng_run\n";
     config << remBwp << "," << remRes << "," << remIterations << ","
            << remHeight << "," << -extent << "," << extent << "," << -extent
            << "," << extent << "," << centralFrequency << "," << bandwidth
-           << "," << txPowerPerBwp << "\n";
+           << "," << txPowerPerBwp << ","
+           << (buildingAware ? "Buildings" : "Default") << ","
+           << enableObstacles << "," << rngSeed << "," << rngRun << "\n";
     std::cout << "\nREM generation completed successfully.\n";
     return 0;
   }
