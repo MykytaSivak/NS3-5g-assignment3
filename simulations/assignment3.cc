@@ -6,6 +6,7 @@
 #include "ns3/mobility-module.h"
 #include "ns3/network-module.h"
 #include "ns3/nr-module.h"
+#include "ns3/point-to-point-module.h"
 #include "ns3/sfnsf.h"
 #include "ns3/traffic-generator-helper.h"
 #include "ns3/traffic-generator-ngmn-video.h"
@@ -100,14 +101,13 @@ static void RecordAccessState(std::ofstream *output, uint32_t ueId,
 
 // Record RRC events with their real UE index, IMSI and cell-local RNTI.
 static void RecordAccessEvent(std::ofstream *output, uint32_t ueId,
-                              std::string event, uint64_t imsi,
-                              uint16_t cellId, uint16_t rnti) {
-  *output << Simulator::Now().GetSeconds() << "," << ueId << "," << imsi
-          << "," << cellId << "," << rnti << "," << event << "\n";
+                              std::string event, uint64_t imsi, uint16_t cellId,
+                              uint16_t rnti) {
+  *output << Simulator::Now().GetSeconds() << "," << ueId << "," << imsi << ","
+          << cellId << "," << rnti << "," << event << "\n";
   std::cout << "[ACCESS] UE " << ueId << " | IMSI: " << imsi
-            << " | Cell: " << cellId << " | RNTI: " << rnti
-            << " | " << event << " | Time: "
-            << Simulator::Now().GetSeconds() << " s\n";
+            << " | Cell: " << cellId << " | RNTI: " << rnti << " | " << event
+            << " | Time: " << Simulator::Now().GetSeconds() << " s\n";
 }
 
 int main(int argc, char *argv[]) {
@@ -153,6 +153,9 @@ int main(int argc, char *argv[]) {
   // Protocol layer measurement configuration
   bool enableLayerTraces = false;
   bool enableAccessTraces = false;
+  bool enablePcap = false;
+  bool enableDelayTraces = false;
+  double delayInterval = 0.1;
 
   // Command-line arguments
   CommandLine cmd(__FILE__);
@@ -210,7 +213,18 @@ int main(int argc, char *argv[]) {
   cmd.AddValue("saturationRateMbps",
                "Offered UDP load per competing UE in Mbps", saturationRateMbps);
 
+  cmd.AddValue("enablePcap", "Capture the remote host point-to-point link",
+               enablePcap);
+  cmd.AddValue("enableDelayTraces", "Sample per-UE downlink IP delay",
+               enableDelayTraces);
+  cmd.AddValue("delayInterval", "Delay sampling interval in seconds",
+               delayInterval);
+
   cmd.Parse(argc, argv);
+
+  NS_ABORT_MSG_IF(enableDelayTraces &&
+                      (!std::isfinite(delayInterval) || delayInterval <= 0.0),
+                  "Delay interval must be finite and positive");
 
   Config::SetDefault("ns3::NrUeRrc::BwpSwitchHysteresis",
                      DoubleValue(bwpSwitchHysteresis));
@@ -232,13 +246,11 @@ int main(int argc, char *argv[]) {
                     "Saturation requires mixed traffic mode");
     NS_ABORT_MSG_IF(enableMobility,
                     "Use stationary UEs for controlled saturation");
-    NS_ABORT_MSG_IF(videoBwp != webBwp,
-                    "Saturation requires a shared BWP");
+    NS_ABORT_MSG_IF(videoBwp != webBwp, "Saturation requires a shared BWP");
     NS_ABORT_MSG_IF(!std::isfinite(saturationRateMbps) ||
                         saturationRateMbps <= 0.0,
                     "Saturation rate must be finite and positive");
-    NS_ABORT_MSG_IF(simTime < 3.0,
-                    "Saturation requires simTime >= 3 seconds");
+    NS_ABORT_MSG_IF(simTime < 3.0, "Saturation requires simTime >= 3 seconds");
   }
 
   // Reproducible random number generation
@@ -457,6 +469,24 @@ int main(int argc, char *argv[]) {
   auto [remoteHost, remoteHostAddress] =
       epcHelper->SetupRemoteHost("10Gb/s", 2500, MilliSeconds(1));
 
+  // Capture the wired IP traffic on the remote-host side of the EPC link.
+  // This is not an over-the-air NR PHY capture.
+  if (enablePcap) {
+    Ptr<NetDevice> captureDevice;
+    for (uint32_t i = 0; i < remoteHost->GetNDevices(); ++i) {
+      auto device = remoteHost->GetDevice(i);
+      if (DynamicCast<PointToPointNetDevice>(device)) {
+        NS_ABORT_MSG_IF(captureDevice,
+                        "Expected exactly one remote-host P2P device");
+        captureDevice = device;
+      }
+    }
+    NS_ABORT_MSG_IF(!captureDevice, "Remote-host P2P device not found");
+    PointToPointHelper p2p;
+    p2p.EnablePcap("remote-host.pcap", captureDevice, true, true);
+    std::cout << "[TRACE] Remote-host PCAP enabled\n";
+  }
+
   // Install the Internet protocol stack on the UEs
   InternetStackHelper internet;
   internet.Install(ueNodes);
@@ -589,16 +619,20 @@ int main(int argc, char *argv[]) {
       auto ue = DynamicCast<NrUeNetDevice>(ueDevices.Get(i));
       auto rrc = ue->GetRrc();
       bool stateOk = rrc->TraceConnectWithoutContext(
-          "StateTransition", MakeBoundCallback(&RecordAccessState, &accessFile, i));
+          "StateTransition",
+          MakeBoundCallback(&RecordAccessState, &accessFile, i));
       bool successOk = rrc->TraceConnectWithoutContext(
-          "RandomAccessSuccessful", MakeBoundCallback(&RecordAccessEvent,
-              &accessFile, i, std::string("random_access_success")));
+          "RandomAccessSuccessful",
+          MakeBoundCallback(&RecordAccessEvent, &accessFile, i,
+                            std::string("random_access_success")));
       bool errorOk = rrc->TraceConnectWithoutContext(
-          "RandomAccessError", MakeBoundCallback(&RecordAccessEvent,
-              &accessFile, i, std::string("random_access_error")));
+          "RandomAccessError",
+          MakeBoundCallback(&RecordAccessEvent, &accessFile, i,
+                            std::string("random_access_error")));
       bool connectionOk = rrc->TraceConnectWithoutContext(
-          "ConnectionEstablished", MakeBoundCallback(&RecordAccessEvent,
-              &accessFile, i, std::string("connection_established")));
+          "ConnectionEstablished",
+          MakeBoundCallback(&RecordAccessEvent, &accessFile, i,
+                            std::string("connection_established")));
       NS_ABORT_MSG_IF(!stateOk || !successOk || !errorOk || !connectionOk,
                       "Failed to connect RRC access traces");
     }
@@ -818,8 +852,8 @@ int main(int argc, char *argv[]) {
       ApplicationContainer loadRxApps;
 
       const uint32_t loadPacketSize = 1200;
-      Time loadInterval = Seconds(loadPacketSize * 8.0 /
-                                  (saturationRateMbps * 1e6));
+      Time loadInterval =
+          Seconds(loadPacketSize * 8.0 / (saturationRateMbps * 1e6));
       NS_ABORT_MSG_IF(loadInterval.IsZero(), "Load interval is too small");
 
       for (uint32_t i : {0u, 2u}) {
@@ -834,8 +868,8 @@ int main(int argc, char *argv[]) {
         sender.SetAttribute("Interval", TimeValue(loadInterval));
         loadTxApps.Add(sender.Install(remoteHost));
 
-        std::cout << "[SATURATION] UE " << i
-                  << " | " << (i == 0 ? "GBR" : "Non-GBR")
+        std::cout << "[SATURATION] UE " << i << " | "
+                  << (i == 0 ? "GBR" : "Non-GBR")
                   << " | Offered load: " << saturationRateMbps << " Mbps"
                   << " | Port: " << port << "\n";
       }
@@ -947,8 +981,80 @@ int main(int argc, char *argv[]) {
     std::cout << "[TRACE] Slot resource allocation enabled\n";
   }
 
+  // Sample cumulative FlowMonitor reception counters. Differences between
+  // successive snapshots give packet-weighted delay within each RX window.
+  // All remote-host-to-UE TCP/UDP IP flows are included, including ACKs.
+  std::ofstream delayFile;
+  std::vector<uint64_t> previousRx(ueNodes.GetN(), 0);
+  std::vector<Time> previousDelay(ueNodes.GetN(), Seconds(0));
+  Time previousSample = Seconds(0);
+  auto delayClassifier =
+      DynamicCast<Ipv4FlowClassifier>(flowMonitorHelper.GetClassifier());
+
+  auto sampleDelay = [&]() {
+    Time now = Simulator::Now();
+    std::vector<uint64_t> received(ueNodes.GetN(), 0);
+    std::vector<Time> delay(ueNodes.GetN(), Seconds(0));
+    for (const auto &[flowId, stats] : monitor->GetFlowStats()) {
+      auto tuple = delayClassifier->FindFlow(flowId);
+      if (tuple.sourceAddress != remoteHostAddress ||
+          (tuple.protocol != 6 && tuple.protocol != 17)) {
+        continue;
+      }
+      for (uint32_t i = 0; i < ueInterfaces.GetN(); ++i) {
+        if (tuple.destinationAddress == ueInterfaces.GetAddress(i)) {
+          received[i] += stats.rxPackets;
+          delay[i] += stats.delaySum;
+          break;
+        }
+      }
+    }
+    for (uint32_t i = 0; i < ueNodes.GetN(); ++i) {
+      NS_ABORT_MSG_IF(received[i] < previousRx[i] ||
+                          delay[i] < previousDelay[i],
+                      "FlowMonitor counters decreased unexpectedly");
+      uint64_t count = received[i] - previousRx[i];
+      double sumMs = (delay[i] - previousDelay[i]).GetSeconds() * 1000.0;
+      auto ue = DynamicCast<NrUeNetDevice>(ueDevices.Get(i));
+      delayFile << previousSample.GetSeconds() << "," << now.GetSeconds() << ","
+                << i << "," << ue->GetRrc()->GetCellId() << "," << count << ","
+                << sumMs << ",";
+      if (count > 0) {
+        delayFile << sumMs / count;
+      }
+      delayFile << "\n";
+      previousRx[i] = received[i];
+      previousDelay[i] = delay[i];
+    }
+    previousSample = now;
+  };
+
+  if (enableDelayTraces) {
+    Time interval = Seconds(delayInterval);
+    NS_ABORT_MSG_IF(interval <= Seconds(0), "Delay interval rounds to zero");
+    NS_ABORT_MSG_IF(!delayClassifier, "IPv4 FlowMonitor classifier not found");
+    delayFile.open("ue-delay-over-time.csv");
+    NS_ABORT_MSG_IF(!delayFile.is_open(), "Cannot open delay output file");
+    delayFile << std::setprecision(15);
+    delayFile << "window_start_s,window_end_s,ue_id,cell_id_at_end,"
+              << "rx_packets,delay_sum_ms,mean_delay_ms\n";
+    for (Time t = interval; t < Seconds(simTime); t += interval) {
+      Simulator::Schedule(t, sampleDelay);
+    }
+    std::cout << "[TRACE] Per-UE IP delay sampling enabled (" << delayInterval
+              << " s)\n";
+  }
+
   Simulator::Stop(Seconds(simTime));
   Simulator::Run();
+
+  // Capture the last (possibly shorter) window after all executed events.
+  if (enableDelayTraces && Simulator::Now() > previousSample) {
+    sampleDelay();
+  }
+  if (delayFile.is_open()) {
+    delayFile.close();
+  }
 
   // Check UE connection states before destroying
   // the simulation objects
@@ -1027,11 +1133,10 @@ int main(int argc, char *argv[]) {
     std::cout << "\nTraffic type: " << trafficType << "\n";
 
     if (enableMixedTraffic) {
-      double trafficDuration =
-          (trafficType == "Saturation GBR" ||
-           trafficType == "Saturation Non-GBR")
-              ? simTime - 1.0
-              : simTime - 0.5;
+      double trafficDuration = (trafficType == "Saturation GBR" ||
+                                trafficType == "Saturation Non-GBR")
+                                   ? simTime - 1.0
+                                   : simTime - 0.5;
 
       double throughputMbps = stats.rxBytes * 8.0 / trafficDuration / 1e6;
 
