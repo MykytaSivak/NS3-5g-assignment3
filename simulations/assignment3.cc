@@ -141,6 +141,9 @@ int main(int argc, char *argv[]) {
   bool enableSaturation = false;
   double saturationRateMbps = 50.0;
 
+  // Bonus task: restrict DL and UL scheduling on the shared BWP in gNB 0.
+  uint32_t notchPercent = 0;
+
   // Same-cell BWP switching
   double bwpSwitchHysteresis = 3.0;
 
@@ -226,6 +229,11 @@ int main(int argc, char *argv[]) {
   cmd.AddValue("saturationRateMbps",
                "Offered UDP load per competing UE in Mbps", saturationRateMbps);
 
+  cmd.AddValue(
+      "notchPercent",
+      "Requested percentage of shared-cell DL and UL RBGs to notch (0-50)",
+      notchPercent);
+
   cmd.AddValue("enablePcap", "Capture the remote host point-to-point link",
                enablePcap);
   cmd.AddValue("enableDelayTraces", "Sample per-UE downlink IP delay",
@@ -294,6 +302,10 @@ int main(int argc, char *argv[]) {
                     "Saturation rate must be finite and positive");
     NS_ABORT_MSG_IF(simTime < 3.0, "Saturation requires simTime >= 3 seconds");
   }
+
+  NS_ABORT_MSG_IF(notchPercent > 50, "Notching percentage must be in [0, 50]");
+  NS_ABORT_MSG_IF(notchPercent > 0 && !enableSaturation,
+                  "Notching requires the controlled saturation experiment");
 
   // Reproducible random number generation
   NS_ABORT_MSG_IF(rngSeed == 0 || rngSeed >= 4294944443ULL,
@@ -693,6 +705,81 @@ int main(int argc, char *argv[]) {
   }
 
   nrHelper->AttachToClosestGnb(ueDevices, gnbDevices);
+
+  // Configure the native scheduler after MAC initialization, before traffic
+  // begins at 0.5 s. Preserve the existing scheduler grouping and RF bandwidth.
+  // Use identical DL and UL masks on the shared cell/BWP. Older OFDMA
+  // implementations validate UL allocations against the DL mask as well.
+  // Symmetric notching avoids the direction-dependent mask mismatch.
+  if (enableSaturation) {
+    auto device = gnbDevices.Get(0);
+    Simulator::Schedule(MilliSeconds(100), [device, videoBwp, notchPercent]() {
+      auto phy = NrHelper::GetGnbPhy(device, videoBwp);
+      auto mac = NrHelper::GetGnbMac(device, videoBwp);
+      auto scheduler = DynamicCast<NrMacSchedulerNs3>(
+          NrHelper::GetScheduler(device, videoBwp));
+      NS_ABORT_MSG_IF(!phy || !mac || !scheduler,
+                      "Cannot retrieve shared-cell PHY, MAC or scheduler");
+
+      const uint32_t totalRb = phy->GetRbNum();
+      const uint32_t rbPerRbg = mac->GetNumRbPerRbg();
+      NS_ABORT_MSG_IF(rbPerRbg == 0 || totalRb < rbPerRbg,
+                      "Invalid resource-block grouping after initialization");
+      // The scheduler uses complete RBGs (integer division of RB count).
+      const uint32_t totalRbg = totalRb / rbPerRbg;
+      const uint32_t notchedRbg =
+          static_cast<uint32_t>(std::lround(totalRbg * (notchPercent / 100.0)));
+      NS_ABORT_MSG_IF(
+          notchedRbg >= totalRbg || (notchPercent > 0 && notchedRbg == 0),
+          "Requested notch cannot be represented with this RBG count");
+      const uint32_t firstNotched = (totalRbg - notchedRbg) / 2;
+      std::vector<bool> mask(totalRbg, true);
+      for (uint32_t rbg = firstNotched; rbg < firstNotched + notchedRbg;
+           ++rbg) {
+        mask[rbg] = false;
+      }
+      // Leave the zero-notch case exactly as in the original experiment.
+      if (notchedRbg > 0) {
+        scheduler->SetDlNotchedRbgMask(mask);
+        scheduler->SetUlNotchedRbgMask(mask);
+        NS_ABORT_MSG_IF(
+            scheduler->GetDlNotchedRbgMask() != mask ||
+                scheduler->GetUlNotchedRbgMask() != mask,
+            "Scheduler did not retain the requested DL/UL notch masks");
+      }
+      const double actualPercent = 100.0 * notchedRbg / totalRbg;
+      const auto cellId = DynamicCast<NrGnbNetDevice>(device)->GetCellId();
+      std::string maskString;
+      for (bool allowed : mask) {
+        maskString += allowed ? '1' : '0';
+      }
+      std::ofstream config("notching-config.csv");
+      NS_ABORT_MSG_IF(!config.is_open(),
+                      "Cannot open notching configuration file");
+      config << std::setprecision(10)
+             << "time_s,cell_id,bwp_id,requested_percent,actual_percent,phy_rb,"
+             << "rb_per_rbg,total_rbg,notched_rbg,available_dl_rbg,"
+             << "notched_rb,available_dl_rb,first_notched_rbg,dl_mask,"
+             << "available_ul_rbg,available_ul_rb,ul_mask,direction\n"
+             << Simulator::Now().GetSeconds() << "," << cellId << ","
+             << videoBwp << "," << notchPercent << "," << actualPercent << ","
+             << totalRb << "," << rbPerRbg << "," << totalRbg << ","
+             << notchedRbg << "," << totalRbg - notchedRbg << ","
+             << notchedRbg * rbPerRbg << ","
+             << (totalRbg - notchedRbg) * rbPerRbg << "," << firstNotched << ","
+             << maskString << "," << totalRbg - notchedRbg << ","
+             << (totalRbg - notchedRbg) * rbPerRbg << "," << maskString
+             << ",DL+UL\n";
+      config.close();
+      NS_ABORT_MSG_IF(!config, "Could not write notching configuration");
+      std::cout << "[NOTCHING] Cell: " << cellId << " | BWP: " << videoBwp
+                << " | PHY RBs: " << totalRb << " | RBs/RBG: " << rbPerRbg
+                << " | Notched DL/UL RBGs: " << notchedRbg << "/" << totalRbg
+                << " (" << actualPercent << "%) | Available RBs per direction: "
+                << (totalRbg - notchedRbg) * rbPerRbg
+                << " | DL/UL Mask: " << maskString << "\n";
+    });
+  }
 
   // =====================================================
   // Standalone radio environment map (REM)
