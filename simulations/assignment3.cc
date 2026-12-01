@@ -115,6 +115,8 @@ int main(int argc, char *argv[]) {
   // Simulation parameters
   uint32_t numUes = 5;
   double simTime = 10.0;
+  uint32_t rngSeed = 1;
+  uint64_t rngRun = 1;
 
   // Mobility parameters
   bool enableMobility = false;
@@ -171,6 +173,9 @@ int main(int argc, char *argv[]) {
   cmd.AddValue("numUes", "Number of user devices", numUes);
 
   cmd.AddValue("simTime", "Simulation duration in seconds", simTime);
+  cmd.AddValue("rngSeed", "Random number generator seed", rngSeed);
+  cmd.AddValue("rngRun", "Random number generator run (substream index)",
+               rngRun);
 
   cmd.AddValue("isd", "Inter-site distance in meters", interSiteDistance);
 
@@ -291,8 +296,13 @@ int main(int argc, char *argv[]) {
   }
 
   // Reproducible random number generation
-  RngSeedManager::SetSeed(1);
-  RngSeedManager::SetRun(1);
+  NS_ABORT_MSG_IF(rngSeed == 0 || rngSeed >= 4294944443ULL,
+                  "RNG seed must be in the range [1, 4294944442]");
+  NS_ABORT_MSG_IF(rngRun == 0, "Use an RNG run number of at least 1");
+  RngSeedManager::SetSeed(rngSeed);
+  RngSeedManager::SetRun(rngRun);
+  std::cout << "[RNG] Seed: " << RngSeedManager::GetSeed()
+            << " | Run: " << RngSeedManager::GetRun() << "\n";
 
   // Create the hexagonal network topology
   HexagonalGridScenarioHelper scenario;
