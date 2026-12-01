@@ -8,6 +8,8 @@
 #include "ns3/nr-module.h"
 
 #include <cmath>
+#include <fstream>
+#include <iomanip>
 #include <iostream>
 
 using namespace ns3;
@@ -28,6 +30,38 @@ static void NotifyHandoverEnd(uint64_t imsi, uint16_t cellId, uint16_t rnti) {
             << " Time: " << Simulator::Now().GetSeconds() << " s"
             << " | IMSI: " << imsi << " | New cell: " << cellId
             << " | RNTI: " << rnti << "\n";
+}
+
+// Record RSRP and RSRQ measurements
+static void RecordRsrp(std::ofstream *output, Ptr<MobilityModel> mobility,
+                       uint16_t rnti, uint16_t cellId, double rsrp, double rsrq,
+                       bool servingCell, uint8_t bwpId) {
+  Vector pos = mobility->GetPosition();
+
+  if (std::isfinite(rsrp)) {
+    *output << Simulator::Now().GetSeconds() << "," << cellId << ","
+            << static_cast<uint32_t>(bwpId) << "," << rnti << "," << servingCell
+            << "," << pos.x << "," << pos.y << "," << pos.z << "," << rsrp
+            << "," << rsrq << "\n";
+  }
+}
+
+// Record downlink SINR measurements
+static void RecordSinr(std::ofstream *output, Ptr<MobilityModel> mobility,
+                       bool controlChannel, uint16_t cellId, uint16_t rnti,
+                       double sinr, uint16_t bwpId) {
+  // Reject invalid values before logarithmic conversion
+  if (!std::isfinite(sinr) || sinr <= 0.0) {
+    return;
+  }
+
+  Vector pos = mobility->GetPosition();
+
+  double sinrDb = 10.0 * std::log10(sinr);
+
+  *output << Simulator::Now().GetSeconds() << "," << cellId << "," << bwpId
+          << "," << rnti << "," << (controlChannel ? "control" : "data") << ","
+          << pos.x << "," << pos.y << "," << pos.z << "," << sinrDb << "\n";
 }
 
 int main(int argc, char *argv[]) {
@@ -303,6 +337,78 @@ int main(int argc, char *argv[]) {
     }
   }
 
+  // =====================================================
+  // Radio measurement collection
+  // =====================================================
+
+  std::ofstream rsrpFile;
+  std::ofstream sinrFile;
+
+  if (enableMobility) {
+    rsrpFile.open("mobility-rsrp.csv");
+    sinrFile.open("mobility-sinr.csv");
+
+    NS_ABORT_MSG_IF(!rsrpFile.is_open(), "Cannot open RSRP output file");
+
+    NS_ABORT_MSG_IF(!sinrFile.is_open(), "Cannot open SINR output file");
+
+    rsrpFile << std::setprecision(10);
+    sinrFile << std::setprecision(10);
+
+    // CSV column names
+    rsrpFile << "time_s,cell_id,bwp_id,rnti,serving,"
+             << "x_m,y_m,z_m,rsrp_dbm,rsrq_db\n";
+
+    sinrFile << "time_s,cell_id,bwp_id,rnti,channel,"
+             << "x_m,y_m,z_m,sinr_db\n";
+
+    // Obtain the mobility model of UE 4
+    auto mobility = ueNodes.Get(4)->GetObject<MobilityModel>();
+
+    // Connect measurement traces for every BWP
+    for (uint32_t bwp = 0; bwp < allBwps.size(); ++bwp) {
+      auto phy = NrHelper::GetUePhy(ueDevices.Get(4), bwp);
+
+      NS_ABORT_MSG_IF(!phy, "UE PHY not found");
+
+      bool rsrpConnected = phy->TraceConnectWithoutContext(
+          "ReportUeMeasurements",
+          MakeBoundCallback(&RecordRsrp, &rsrpFile, mobility));
+
+      bool dataSinrConnected = phy->TraceConnectWithoutContext(
+          "DlDataSinr",
+          MakeBoundCallback(&RecordSinr, &sinrFile, mobility, false));
+
+      bool ctrlSinrConnected = phy->TraceConnectWithoutContext(
+          "DlCtrlSinr",
+          MakeBoundCallback(&RecordSinr, &sinrFile, mobility, true));
+
+      NS_ABORT_MSG_IF(!rsrpConnected || !dataSinrConnected ||
+                          !ctrlSinrConnected,
+                      "Failed to connect radio measurement traces");
+
+      std::cout << "[TRACE] Radio measurements enabled"
+                << " for UE 4, BWP " << bwp << "\n";
+    }
+
+    // Export base station positions and cell IDs
+    std::ofstream cellFile("mobility-cells.csv");
+
+    NS_ABORT_MSG_IF(!cellFile.is_open(), "Cannot open cell positions file");
+
+    cellFile << std::setprecision(10);
+    cellFile << "gnb_id,cell_id,x_m,y_m,z_m\n";
+
+    for (uint32_t i = 0; i < gnbNodes.GetN(); ++i) {
+      auto device = DynamicCast<NrGnbNetDevice>(gnbDevices.Get(i));
+
+      Vector pos = gnbNodes.Get(i)->GetObject<MobilityModel>()->GetPosition();
+
+      cellFile << i << "," << device->GetCellId() << "," << pos.x << ","
+               << pos.y << "," << pos.z << "\n";
+    }
+  }
+
   nrHelper->AttachToClosestGnb(ueDevices, gnbDevices);
 
   // =====================================================
@@ -505,6 +611,13 @@ int main(int argc, char *argv[]) {
                                              : "baseline-flowmon.xml",
                               true, true);
   Simulator::Destroy();
+
+  if (enableMobility) {
+    rsrpFile.close();
+    sinrFile.close();
+
+    std::cout << "\nRadio measurement files saved.\n";
+  }
 
   std::cout << "\nSimulation completed successfully.\n";
 
