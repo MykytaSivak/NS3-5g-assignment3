@@ -13,6 +13,7 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <vector>
 
 using namespace ns3;
 
@@ -66,6 +67,12 @@ static void RecordSinr(std::ofstream *output, Ptr<MobilityModel> mobility,
           << pos.x << "," << pos.y << "," << pos.z << "," << sinrDb << "\n";
 }
 
+// Count bytes received by an application
+static void RecordApplicationRx(uint64_t *totalBytes, Ptr<const Packet> packet,
+                                const Address &from) {
+  *totalBytes += packet->GetSize();
+}
+
 int main(int argc, char *argv[]) {
   // Simulation parameters
   uint32_t numUes = 5;
@@ -98,6 +105,9 @@ int main(int argc, char *argv[]) {
 
   uint64_t videoGbr = 100000;
   uint64_t videoMbr = 1000000;
+
+  // Protocol layer measurement configuration
+  bool enableLayerTraces = false;
 
   // Command-line arguments
   CommandLine cmd(__FILE__);
@@ -138,6 +148,9 @@ int main(int argc, char *argv[]) {
   cmd.AddValue("videoGbr", "Video guaranteed bit rate in bit/s", videoGbr);
 
   cmd.AddValue("videoMbr", "Video maximum bit rate in bit/s", videoMbr);
+
+  cmd.AddValue("enableLayerTraces", "Enable MAC and RLC protocol traces",
+               enableLayerTraces);
 
   cmd.Parse(argc, argv);
 
@@ -465,11 +478,29 @@ int main(int argc, char *argv[]) {
     }
   }
 
+  // Enable protocol layer measurements
+  if (enableLayerTraces) {
+    nrHelper->EnableDlMacSchedTraces();
+    nrHelper->EnableUlMacSchedTraces();
+    nrHelper->EnableRlcSimpleTraces();
+
+    std::cout << "[TRACE] MAC and RLC traces enabled\n";
+
+    for (uint32_t i = 0; i < ueDevices.GetN(); ++i) {
+      auto ue = DynamicCast<NrUeNetDevice>(ueDevices.Get(i));
+
+      std::cout << "UE " << i << " | IMSI: " << ue->GetImsi() << "\n";
+    }
+  }
+
   nrHelper->AttachToClosestGnb(ueDevices, gnbDevices);
 
   // =====================================================
   // Baseline UDP traffic
   // =====================================================
+
+  // Per-UE application-layer received bytes
+  std::vector<uint64_t> applicationRxBytes(ueNodes.GetN(), 0);
 
   if (!enableMixedTraffic) {
 
@@ -544,7 +575,16 @@ int main(int argc, char *argv[]) {
           "ns3::UdpSocketFactory",
           InetSocketAddress(Ipv4Address::GetAny(), port));
 
-      videoRxApps.Add(videoSink.Install(ueNodes.Get(i)));
+      ApplicationContainer installedSink = videoSink.Install(ueNodes.Get(i));
+
+      videoRxApps.Add(installedSink);
+
+      bool traceConnected = installedSink.Get(0)->TraceConnectWithoutContext(
+          "Rx",
+          MakeBoundCallback(&RecordApplicationRx, &applicationRxBytes[i]));
+
+      NS_ABORT_MSG_IF(!traceConnected,
+                      "Failed to connect video application trace");
 
       // Configure guaranteed and maximum bit rates
       NrGbrQosInformation qosInfo;
@@ -587,7 +627,18 @@ int main(int argc, char *argv[]) {
     ApplicationContainer httpClientApps;
 
     for (uint32_t i = 2; i < ueNodes.GetN(); ++i) {
-      httpClientApps.Add(httpClientHelper.Install(ueNodes.Get(i)));
+
+      ApplicationContainer installedClient =
+          httpClientHelper.Install(ueNodes.Get(i));
+
+      httpClientApps.Add(installedClient);
+
+      bool traceConnected = installedClient.Get(0)->TraceConnectWithoutContext(
+          "Rx",
+          MakeBoundCallback(&RecordApplicationRx, &applicationRxBytes[i]));
+
+      NS_ABORT_MSG_IF(!traceConnected,
+                      "Failed to connect HTTP application trace");
 
       // Non-guaranteed bit rate QoS flow
       NrQosFlow webFlow(NrQosFlow::NGBR_VIDEO_TCP_DEFAULT);
@@ -823,6 +874,42 @@ int main(int argc, char *argv[]) {
           ? "mixed-flowmon.xml"
           : (enableMobility ? "mobility-flowmon.xml" : "baseline-flowmon.xml"),
       true, true);
+
+  // =====================================================
+  // Application-layer throughput
+  // =====================================================
+
+  if (enableMixedTraffic) {
+    std::ofstream appFile("application-throughput.csv");
+
+    NS_ABORT_MSG_IF(!appFile.is_open(),
+                    "Cannot open application throughput file");
+
+    appFile << std::setprecision(10);
+
+    appFile << "ue_id,traffic_type,rx_bytes,"
+            << "duration_s,throughput_mbps\n";
+
+    // Common observation window, including drain time
+    double observationDuration = simTime - 0.5;
+
+    std::cout << "\n=== Application Throughput ===\n";
+
+    for (uint32_t i = 0; i < ueNodes.GetN(); ++i) {
+      double throughputMbps =
+          applicationRxBytes[i] * 8.0 / observationDuration / 1e6;
+
+      std::string trafficType = i < 2 ? "Video" : "HTTP";
+
+      std::cout << "UE " << i << " | " << trafficType
+                << " | Rx bytes: " << applicationRxBytes[i]
+                << " | Throughput: " << throughputMbps << " Mbps\n";
+
+      appFile << i << "," << trafficType << "," << applicationRxBytes[i] << ","
+              << observationDuration << "," << throughputMbps << "\n";
+    }
+  }
+
   Simulator::Destroy();
 
   if (enableMobility) {
