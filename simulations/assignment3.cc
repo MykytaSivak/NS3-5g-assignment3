@@ -131,6 +131,8 @@ int main(int argc, char *argv[]) {
 
   // Network geometry
   double interSiteDistance = 300.0;
+  // Separate bonus mode: seven sites, three directional cells per site.
+  bool enableSectors = false;
 
   // NR radio parameters
   double centralFrequency = 28e9;
@@ -182,6 +184,8 @@ int main(int argc, char *argv[]) {
   CommandLine cmd(__FILE__);
 
   cmd.AddValue("numUes", "Number of user devices", numUes);
+  cmd.AddValue("enableSectors", "Enable three directional sectors per site",
+               enableSectors);
 
   cmd.AddValue("simTime", "Simulation duration in seconds", simTime);
   cmd.AddValue("rngSeed", "Random number generator seed", rngSeed);
@@ -266,6 +270,18 @@ int main(int argc, char *argv[]) {
 
   cmd.Parse(argc, argv);
 
+  if (enableSectors) {
+    NS_ABORT_MSG_IF(numUes != 21,
+                    "Sector mode requires --numUes=21 (one per sector)");
+    NS_ABORT_MSG_IF(
+        enableMobility || enableMixedTraffic || enableSaturation ||
+            buildingAware,
+        "Sector mode is a separate stationary UDP or REM experiment");
+    NS_ABORT_MSG_IF(!std::isfinite(interSiteDistance) ||
+                        interSiteDistance < 150.0,
+                    "Sector experiment requires finite ISD >= 150 m");
+  }
+
   NS_ABORT_MSG_IF(enableObstacles && !buildingAware,
                   "Obstacles require --buildingAware=1");
   NS_ABORT_MSG_IF(buildingAware && !enableRem,
@@ -345,7 +361,9 @@ int main(int argc, char *argv[]) {
   scenario.SetScenarioParameters("UMa");
 
   // Override the default geometry
-  scenario.SetSectorization(HexagonalGridScenarioHelper::SINGLE);
+  scenario.SetSectorization(enableSectors
+                                ? HexagonalGridScenarioHelper::TRIPLE
+                                : HexagonalGridScenarioHelper::SINGLE);
 
   scenario.m_isd = interSiteDistance;
   scenario.SetNumRings(1);
@@ -369,6 +387,25 @@ int main(int argc, char *argv[]) {
   // Retrieve base stations and user devices
   NodeContainer gnbNodes = scenario.GetBaseStations();
   NodeContainer ueNodes = scenario.GetUserTerminals();
+
+  if (enableSectors) {
+    NS_ABORT_MSG_IF(scenario.GetNumSites() != 7 || gnbNodes.GetN() != 21 ||
+                        ueNodes.GetN() != 21,
+                    "Expected 7 sites, 21 sector cells and 21 UEs");
+    // Controlled placement: 60 m horizontally along each assigned boresight.
+    // The scenario helper's original gnuplot file predates this repositioning;
+    // use sector-layout.csv or rem-positions.csv for the actual coordinates.
+    for (uint32_t i = 0; i < ueNodes.GetN(); ++i) {
+      const auto cell = scenario.GetCellIndex(i);
+      const double angle = scenario.GetAntennaOrientationRadians(cell);
+      const auto gnb =
+          gnbNodes.Get(cell)->GetObject<MobilityModel>()->GetPosition();
+      auto mob = ueNodes.Get(i)->GetObject<MobilityModel>();
+      const double height = mob->GetPosition().z;
+      mob->SetPosition(Vector(gnb.x + 60.0 * std::cos(angle),
+                              gnb.y + 60.0 * std::sin(angle), height));
+    }
+  }
 
   // One fixed office building east of the central gNB. The empty-building
   // control uses the same deterministic condition model and node geometry.
@@ -537,8 +574,13 @@ int main(int argc, char *argv[]) {
 
   nrHelper->SetGnbAntennaAttribute("NumColumns", UintegerValue(8));
 
-  nrHelper->SetGnbAntennaAttribute(
-      "AntennaElement", PointerValue(CreateObject<IsotropicAntennaModel>()));
+  if (enableSectors) {
+    nrHelper->SetGnbAntennaAttribute(
+        "AntennaElement", PointerValue(CreateObject<ThreeGppAntennaModel>()));
+  } else {
+    nrHelper->SetGnbAntennaAttribute(
+        "AntennaElement", PointerValue(CreateObject<IsotropicAntennaModel>()));
+  }
 
   // Configure UE antenna arrays
   nrHelper->SetUeAntennaAttribute("NumRows", UintegerValue(2));
@@ -553,8 +595,11 @@ int main(int argc, char *argv[]) {
 
   NetDeviceContainer ueDevices = nrHelper->InstallUeDevice(ueNodes, allBwps);
 
-  // Divide total Tx power equally between two BWPs
-  double txPowerPerBwp = gnbTxPower - 10.0 * std::log10(2.0);
+  // Keep the nominal site power fixed: split it among three sectors in
+  // sector mode, and split each cell's power equally between its two BWPs.
+  const double txPowerPerCell =
+      enableSectors ? gnbTxPower - 10.0 * std::log10(3.0) : gnbTxPower;
+  double txPowerPerBwp = txPowerPerCell - 10.0 * std::log10(2.0);
 
   // Configure both BWPs on every gNodeB
   for (uint32_t i = 0; i < gnbDevices.GetN(); ++i) {
@@ -568,6 +613,22 @@ int main(int argc, char *argv[]) {
 
     phy0->SetTxPower(txPowerPerBwp);
     phy1->SetTxPower(txPowerPerBwp);
+
+    if (enableSectors) {
+      const double angle = scenario.GetAntennaOrientationRadians(i);
+      for (uint8_t bwp = 0; bwp < 2; ++bwp) {
+        auto phy = NrHelper::GetGnbPhy(gnbDevices.Get(i), bwp);
+        auto array = DynamicCast<UniformPlanarArray>(
+            phy->GetSpectrumPhy()->GetAntenna());
+        NS_ABORT_MSG_IF(!array,
+                        "Sector antenna must be a uniform planar array");
+        array->SetAttribute("BearingAngle", DoubleValue(angle));
+        DoubleValue actual;
+        array->GetAttribute("BearingAngle", actual);
+        NS_ABORT_MSG_IF(std::abs(actual.Get() - angle) > 1e-9,
+                        "Sector bearing was not applied");
+      }
+    }
   }
 
   // =====================================================
@@ -754,7 +815,33 @@ int main(int argc, char *argv[]) {
     std::cout << "[TRACE] Random access and control message traces enabled\n";
   }
 
-  nrHelper->AttachToClosestGnb(ueDevices, gnbDevices);
+  if (enableSectors) {
+    std::ofstream layout("sector-layout.csv");
+    NS_ABORT_MSG_IF(!layout.is_open(), "Cannot open sector layout file");
+    layout << std::setprecision(10)
+           << "site_id,sector_id,gnb_index,cell_id,bearing_deg,"
+           << "gnb_x_m,gnb_y_m,gnb_z_m,ue_id,ue_x_m,ue_y_m,ue_z_m,"
+           << "site_tx_dbm,cell_tx_dbm,bwp_tx_dbm\n";
+    std::cout << "[SECTORS] Sites: " << scenario.GetNumSites()
+              << " | Cells: " << gnbDevices.GetN()
+              << " | UEs: " << ueDevices.GetN() << "\n";
+    for (uint32_t i = 0; i < ueDevices.GetN(); ++i) {
+      const auto c = scenario.GetCellIndex(i);
+      auto device = DynamicCast<NrGnbNetDevice>(gnbDevices.Get(c));
+      const auto g = gnbNodes.Get(c)->GetObject<MobilityModel>()->GetPosition();
+      const auto u = ueNodes.Get(i)->GetObject<MobilityModel>()->GetPosition();
+      layout << scenario.GetSiteIndex(c) << "," << scenario.GetSectorIndex(c)
+             << "," << c << "," << device->GetCellId() << ","
+             << scenario.GetAntennaOrientationDegrees(c) << "," << g.x << ","
+             << g.y << "," << g.z << "," << i << "," << u.x << "," << u.y << ","
+             << u.z << "," << gnbTxPower << "," << txPowerPerCell << ","
+             << txPowerPerBwp << "\n";
+      // Do not use nearest-distance selection for nearly co-located sectors.
+      nrHelper->AttachToGnb(ueDevices.Get(i), gnbDevices.Get(c));
+    }
+  } else {
+    nrHelper->AttachToClosestGnb(ueDevices, gnbDevices);
+  }
 
   // Configure the native scheduler after MAC initialization, before traffic
   // begins at 0.5 s. Preserve the existing scheduler grouping and RF bandwidth.
@@ -1220,7 +1307,12 @@ int main(int argc, char *argv[]) {
 
   std::cout << "BWP 1 numerology: " << numerologyBwp1 << "\n";
 
-  std::cout << "Total gNB Tx power: " << gnbTxPower << " dBm\n";
+  if (enableSectors) {
+    std::cout << "Total site Tx power: " << gnbTxPower << " dBm\n"
+              << "Total sector Tx power: " << txPowerPerCell << " dBm\n";
+  } else {
+    std::cout << "Total gNB Tx power: " << gnbTxPower << " dBm\n";
+  }
 
   std::cout << "Tx power per BWP: " << txPowerPerBwp << " dBm\n";
 
@@ -1486,6 +1578,46 @@ int main(int argc, char *argv[]) {
     } else {
       std::cout << "Mean delay: N/A\n";
     }
+  }
+
+  if (enableSectors) {
+    std::vector<uint64_t> tx(ueDevices.GetN(), 0), rx(ueDevices.GetN(), 0);
+    for (const auto &[flowId, stats] : flowStats) {
+      const auto tuple = classifier->FindFlow(flowId);
+      if (tuple.sourceAddress != remoteHostAddress || tuple.protocol != 17) {
+        continue;
+      }
+      for (uint32_t i = 0; i < ueDevices.GetN(); ++i) {
+        if (tuple.destinationAddress == ueInterfaces.GetAddress(i) &&
+            tuple.destinationPort == 5000 + i) {
+          tx[i] += stats.txPackets;
+          rx[i] += stats.rxPackets;
+        }
+      }
+    }
+    std::ofstream results("sector-attachments.csv");
+    NS_ABORT_MSG_IF(!results.is_open(), "Cannot open sector attachment file");
+    results << "ue_id,site_id,sector_id,expected_cell_id,actual_cell_id,"
+            << "connected,matched_cell,tx_packets,rx_packets\n";
+    uint32_t matched = 0, delivered = 0;
+    for (uint32_t i = 0; i < ueDevices.GetN(); ++i) {
+      const auto c = scenario.GetCellIndex(i);
+      const auto expected =
+          DynamicCast<NrGnbNetDevice>(gnbDevices.Get(c))->GetCellId();
+      auto rrc = DynamicCast<NrUeNetDevice>(ueDevices.Get(i))->GetRrc();
+      const bool connected = rrc->GetState() == NrUeRrc::CONNECTED_NORMALLY;
+      const bool correct = connected && rrc->GetCellId() == expected;
+      matched += correct;
+      delivered += correct && rx[i] > 0;
+      results << i << "," << scenario.GetSiteIndex(c) << ","
+              << scenario.GetSectorIndex(c) << "," << expected << ","
+              << rrc->GetCellId() << "," << connected << "," << correct << ","
+              << tx[i] << "," << rx[i] << "\n";
+    }
+    std::cout << "[SECTORS] Correctly connected UEs: " << matched << "/"
+              << ueDevices.GetN()
+              << " | Correctly connected with received UDP: " << delivered
+              << "/" << ueDevices.GetN() << "\n";
   }
 
   // Save detailed flow statistics
