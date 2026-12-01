@@ -6,6 +6,7 @@
 #include "ns3/mobility-module.h"
 #include "ns3/network-module.h"
 #include "ns3/nr-module.h"
+#include "ns3/sfnsf.h"
 #include "ns3/traffic-generator-helper.h"
 #include "ns3/traffic-generator-ngmn-video.h"
 
@@ -73,6 +74,17 @@ static void RecordApplicationRx(uint64_t *totalBytes, Ptr<const Packet> packet,
   *totalBytes += packet->GetSize();
 }
 
+// Record data resource allocation on the shared BWP.
+static void RecordSlotUsage(std::ofstream *output, const SfnSf &sfnSf,
+                            uint32_t scheduledUe, uint32_t usedReg,
+                            uint32_t usedSym, uint32_t availableRb,
+                            uint32_t availableSym, uint16_t bwpId,
+                            uint16_t cellId) {
+  *output << Simulator::Now().GetSeconds() << "," << cellId << "," << bwpId
+          << "," << scheduledUe << "," << usedReg << "," << usedSym << ","
+          << availableRb << "," << availableSym << "\n";
+}
+
 int main(int argc, char *argv[]) {
   // Simulation parameters
   uint32_t numUes = 5;
@@ -96,6 +108,13 @@ int main(int argc, char *argv[]) {
 
   uint32_t numerologyBwp0 = 2;
   uint32_t numerologyBwp1 = 3;
+
+  // Controlled saturation experiment
+  bool enableSaturation = false;
+  double saturationRateMbps = 50.0;
+
+  // Same-cell BWP switching
+  double bwpSwitchHysteresis = 3.0;
 
   // Application traffic configuration
   bool enableMixedTraffic = false;
@@ -152,7 +171,19 @@ int main(int argc, char *argv[]) {
   cmd.AddValue("enableLayerTraces", "Enable MAC and RLC protocol traces",
                enableLayerTraces);
 
+  cmd.AddValue("bwpSwitchHysteresis",
+               "Same-cell BWP switching hysteresis in dB", bwpSwitchHysteresis);
+
+  cmd.AddValue("enableSaturation", "Enable shared-BWP congestion experiment",
+               enableSaturation);
+
+  cmd.AddValue("saturationRateMbps",
+               "Offered UDP load per competing UE in Mbps", saturationRateMbps);
+
   cmd.Parse(argc, argv);
+
+  Config::SetDefault("ns3::NrUeRrc::BwpSwitchHysteresis",
+                     DoubleValue(bwpSwitchHysteresis));
 
   if (enableMixedTraffic) {
     NS_ABORT_MSG_IF(numUes != 5, "Mixed traffic requires exactly five UEs");
@@ -164,6 +195,18 @@ int main(int argc, char *argv[]) {
 
     NS_ABORT_MSG_IF(simTime < 2.0,
                     "Mixed traffic requires simTime >= 2 seconds");
+  }
+
+  if (enableSaturation) {
+    NS_ABORT_MSG_IF(!enableMixedTraffic,
+                    "Saturation requires mixed traffic mode");
+    NS_ABORT_MSG_IF(enableMobility,
+                    "Use stationary UEs for controlled saturation");
+    NS_ABORT_MSG_IF(videoBwp != webBwp, "Saturation requires a shared BWP");
+    NS_ABORT_MSG_IF(!std::isfinite(saturationRateMbps) ||
+                        saturationRateMbps <= 0.0,
+                    "Saturation rate must be finite and positive");
+    NS_ABORT_MSG_IF(simTime < 3.0, "Saturation requires simTime >= 3 seconds");
   }
 
   // Reproducible random number generation
@@ -201,6 +244,15 @@ int main(int argc, char *argv[]) {
   // Retrieve base stations and user devices
   NodeContainer gnbNodes = scenario.GetBaseStations();
   NodeContainer ueNodes = scenario.GetUserTerminals();
+
+  // Place UE 2 near UE 0 for shared-cell competition.
+  if (enableSaturation) {
+    Vector pos = ueNodes.Get(0)->GetObject<MobilityModel>()->GetPosition();
+    pos.x += 5.0;
+    ueNodes.Get(2)->GetObject<MobilityModel>()->SetPosition(pos);
+
+    std::cout << "[SATURATION] UE 2 relocated near UE 0\n";
+  }
 
   // =====================================================
   // UE mobility configuration
@@ -604,6 +656,15 @@ int main(int argc, char *argv[]) {
 
       videoRule->Add(videoFilter);
 
+      // Additional load shares UE 0's GBR QoS flow.
+      if (enableSaturation && i == 0) {
+        NrQosRule::PacketFilter loadFilter;
+        loadFilter.direction = NrQosRule::DOWNLINK;
+        loadFilter.localPortStart = 7000;
+        loadFilter.localPortEnd = 7000;
+        videoRule->Add(loadFilter);
+      }
+
       nrHelper->ActivateDedicatedQosFlow(ueDevices.Get(i), videoFlow,
                                          videoRule);
 
@@ -653,6 +714,15 @@ int main(int argc, char *argv[]) {
 
       webRule->Add(webFilter);
 
+      // Additional load shares UE 2's non-GBR QoS flow.
+      if (enableSaturation && i == 2) {
+        NrQosRule::PacketFilter loadFilter;
+        loadFilter.direction = NrQosRule::DOWNLINK;
+        loadFilter.localPortStart = 7002;
+        loadFilter.localPortEnd = 7002;
+        webRule->Add(loadFilter);
+      }
+
       nrHelper->ActivateDedicatedQosFlow(ueDevices.Get(i), webFlow, webRule);
 
       std::cout << "UE " << i << " | HTTP web browsing"
@@ -675,6 +745,40 @@ int main(int argc, char *argv[]) {
 
     videoRxApps.Stop(Seconds(simTime));
     httpServerApps.Stop(Seconds(simTime));
+
+    // Controlled UDP load, independent of the original applications.
+    if (enableSaturation) {
+      ApplicationContainer loadTxApps;
+      ApplicationContainer loadRxApps;
+
+      const uint32_t loadPacketSize = 1200;
+      Time loadInterval =
+          Seconds(loadPacketSize * 8.0 / (saturationRateMbps * 1e6));
+      NS_ABORT_MSG_IF(loadInterval.IsZero(), "Load interval is too small");
+
+      for (uint32_t i : {0u, 2u}) {
+        uint16_t port = 7000 + i;
+
+        UdpServerHelper receiver(port);
+        loadRxApps.Add(receiver.Install(ueNodes.Get(i)));
+
+        UdpClientHelper sender(ueInterfaces.GetAddress(i), port);
+        sender.SetAttribute("PacketSize", UintegerValue(loadPacketSize));
+        sender.SetAttribute("MaxPackets", UintegerValue(1000000));
+        sender.SetAttribute("Interval", TimeValue(loadInterval));
+        loadTxApps.Add(sender.Install(remoteHost));
+
+        std::cout << "[SATURATION] UE " << i << " | "
+                  << (i == 0 ? "GBR" : "Non-GBR")
+                  << " | Offered load: " << saturationRateMbps << " Mbps"
+                  << " | Port: " << port << "\n";
+      }
+
+      loadRxApps.Start(Seconds(0.1));
+      loadTxApps.Start(Seconds(1.0));
+      loadTxApps.Stop(Seconds(simTime - 0.2));
+      loadRxApps.Stop(Seconds(simTime));
+    }
   }
 
   // Install FlowMonitor on communication endpoints
@@ -759,6 +863,24 @@ int main(int argc, char *argv[]) {
     }
   }
 
+  // Collect data resource allocation on the shared BWP.
+  std::ofstream slotUsageFile;
+
+  if (enableSaturation) {
+    slotUsageFile.open("slot-usage.csv");
+    NS_ABORT_MSG_IF(!slotUsageFile.is_open(), "Cannot open slot usage file");
+
+    slotUsageFile << std::setprecision(10);
+    slotUsageFile << "time_s,cell_id,bwp_id,scheduled_ues,"
+                  << "used_reg,used_symbols,available_rb,available_symbols\n";
+
+    auto phy = NrHelper::GetGnbPhy(gnbDevices.Get(0), videoBwp);
+    bool connected = phy->TraceConnectWithoutContext(
+        "SlotDataStats", MakeBoundCallback(&RecordSlotUsage, &slotUsageFile));
+    NS_ABORT_MSG_IF(!connected, "Failed to connect slot usage trace");
+    std::cout << "[TRACE] Slot resource allocation enabled\n";
+  }
+
   Simulator::Stop(Seconds(simTime));
   Simulator::Run();
 
@@ -775,7 +897,7 @@ int main(int argc, char *argv[]) {
 
     std::cout << "UE " << i << " | Cell ID: " << rrc->GetCellId()
               << " | Status: " << (connected ? "CONNECTED" : "NOT CONNECTED")
-              << "\n";
+              << " | RNTI: " << rrc->GetRnti() << "\n";
   }
 
   // =====================================================
@@ -816,8 +938,14 @@ int main(int argc, char *argv[]) {
     std::string trafficType = "Baseline UDP";
 
     if (enableMixedTraffic) {
-      if (tuple.protocol == 17 && ueId < 2 &&
-          tuple.destinationPort == 6000 + ueId) {
+      if (enableSaturation && tuple.protocol == 17 && ueId == 0 &&
+          tuple.destinationPort == 7000) {
+        trafficType = "Saturation GBR";
+      } else if (enableSaturation && tuple.protocol == 17 && ueId == 2 &&
+                 tuple.destinationPort == 7002) {
+        trafficType = "Saturation Non-GBR";
+      } else if (tuple.protocol == 17 && ueId < 2 &&
+                 tuple.destinationPort == 6000 + ueId) {
         trafficType = "Video GBR";
       } else if (tuple.protocol == 6 && ueId >= 2 && tuple.sourcePort == 80) {
         trafficType = "HTTP Non-GBR";
@@ -833,7 +961,10 @@ int main(int argc, char *argv[]) {
     std::cout << "\nTraffic type: " << trafficType << "\n";
 
     if (enableMixedTraffic) {
-      double trafficDuration = simTime - 0.7;
+      double trafficDuration = (trafficType == "Saturation GBR" ||
+                                trafficType == "Saturation Non-GBR")
+                                   ? simTime - 1.0
+                                   : simTime - 0.5;
 
       double throughputMbps = stats.rxBytes * 8.0 / trafficDuration / 1e6;
 
@@ -911,6 +1042,10 @@ int main(int argc, char *argv[]) {
   }
 
   Simulator::Destroy();
+
+  if (slotUsageFile.is_open()) {
+    slotUsageFile.close();
+  }
 
   if (enableMobility) {
     rsrpFile.close();
