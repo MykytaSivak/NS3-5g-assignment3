@@ -133,6 +133,7 @@ int main(int argc, char *argv[]) {
   double interSiteDistance = 300.0;
   // Separate bonus mode: seven sites, three directional cells per site.
   bool enableSectors = false;
+  bool enableIpv6 = false;
 
   // NR radio parameters
   double centralFrequency = 28e9;
@@ -183,6 +184,8 @@ int main(int argc, char *argv[]) {
   // Command-line arguments
   CommandLine cmd(__FILE__);
 
+  cmd.AddValue("enableIpv6", "Run stationary bidirectional IPv6 UDP validation",
+               enableIpv6);
   cmd.AddValue("numUes", "Number of user devices", numUes);
   cmd.AddValue("enableSectors", "Enable three directional sectors per site",
                enableSectors);
@@ -269,6 +272,17 @@ int main(int argc, char *argv[]) {
   cmd.AddValue("remHeight", "REM receiver height in meters", remHeight);
 
   cmd.Parse(argc, argv);
+
+  if (enableIpv6) {
+    NS_ABORT_MSG_IF(
+        numUes != 5 || !std::isfinite(simTime) || simTime < 5.0,
+        "IPv6 validation requires five UEs and simTime >= 5 seconds");
+    NS_ABORT_MSG_IF(
+        enableSectors || enableMobility || enableMixedTraffic ||
+            enableSaturation || enableRem || buildingAware ||
+            enableAccessTraces || enableLayerTraces || enableDelayTraces,
+        "IPv6 validation is a separate stationary UDP mode; PCAP is supported");
+  }
 
   if (enableSectors) {
     NS_ABORT_MSG_IF(numUes != 21,
@@ -634,6 +648,173 @@ int main(int argc, char *argv[]) {
   // =====================================================
   // Core network and IP configuration
   // =====================================================
+
+  // Separate IPv6 user-plane connectivity experiment. Keep the existing IPv4
+  // application and classifier paths unchanged for all previous experiments.
+  if (enableIpv6) {
+    auto [host, host6] =
+        epcHelper->SetupRemoteHost6("10Gb/s", 2500, MilliSeconds(1));
+    InternetStackHelper ipv6Internet;
+    ipv6Internet.Install(ueNodes);
+    auto interfaces6 = epcHelper->AssignUeIpv6Address(ueDevices);
+    NS_ABORT_MSG_IF(interfaces6.GetN() != ueDevices.GetN(),
+                    "Unexpected IPv6 interface count");
+    const auto gateway6 = epcHelper->GetUeDefaultGatewayAddress6();
+    Ipv6StaticRoutingHelper routing6;
+    std::vector<Ipv6Address> addresses6;
+    std::ofstream addresses("ipv6-addresses.csv");
+    NS_ABORT_MSG_IF(!addresses.is_open(), "Cannot open IPv6 address output");
+    addresses << "ue_id,ue_ipv6,remote_ipv6,gateway_ipv6,interface_index\n";
+    std::cout << "\n=== IPv6 configuration ===\nRemote host: " << host6
+              << "\nUE gateway: " << gateway6 << "\n";
+    for (uint32_t i = 0; i < ueDevices.GetN(); ++i) {
+      auto ipv6 = ueNodes.Get(i)->GetObject<Ipv6>();
+      int32_t index = ipv6->GetInterfaceForDevice(ueDevices.Get(i));
+      NS_ABORT_MSG_IF(index < 0, "UE NR IPv6 interface missing");
+      // Address index 0 is link-local; index 1 is the assigned global address.
+      auto addr = interfaces6.GetAddress(i, 1);
+      NS_ABORT_MSG_IF(addr.IsAny() || addr.IsLinkLocal(),
+                      "Invalid UE IPv6 address");
+      addresses6.push_back(addr);
+      routing6.GetStaticRouting(ipv6)->SetDefaultRoute(gateway6, index);
+      addresses << i << "," << addr << "," << host6 << "," << gateway6 << ","
+                << index << "\n";
+      std::cout << "UE " << i << ": " << addr << "\n";
+    }
+    addresses.close();
+    if (enablePcap) {
+      Ptr<NetDevice> captureDevice;
+      for (uint32_t i = 0; i < host->GetNDevices(); ++i) {
+        auto device = host->GetDevice(i);
+        if (DynamicCast<PointToPointNetDevice>(device)) {
+          NS_ABORT_MSG_IF(captureDevice, "Expected one remote-host P2P device");
+          captureDevice = device;
+        }
+      }
+      NS_ABORT_MSG_IF(!captureDevice, "Remote-host P2P device missing");
+      PointToPointHelper p2p;
+      p2p.EnablePcap("remote-host-ipv6.pcap", captureDevice, true, true);
+      std::cout << "[TRACE] Remote-host IPv6 PCAP enabled\n";
+    }
+    nrHelper->AttachToClosestGnb(ueDevices, gnbDevices);
+
+    ApplicationContainer dlServers, ulServers, dlClients, ulClients;
+    constexpr uint32_t count = 50;
+    constexpr uint32_t bytes = 1000;
+    for (uint32_t i = 0; i < ueDevices.GetN(); ++i) {
+      const uint16_t dlPort = 5000 + i;
+      const uint16_t ulPort = 6000 + i;
+      UdpServerHelper dlServer(dlPort), ulServer(ulPort);
+      dlServers.Add(dlServer.Install(ueNodes.Get(i)));
+      ulServers.Add(ulServer.Install(host));
+      UdpClientHelper dlClient(addresses6[i], dlPort), ulClient(host6, ulPort);
+      for (auto *client : {&dlClient, &ulClient}) {
+        client->SetAttribute("PacketSize", UintegerValue(bytes));
+        client->SetAttribute("MaxPackets", UintegerValue(count));
+        client->SetAttribute("Interval", TimeValue(MilliSeconds(10)));
+      }
+      dlClients.Add(dlClient.Install(host));
+      ulClients.Add(ulClient.Install(ueNodes.Get(i)));
+    }
+    dlServers.Start(Seconds(1.5));
+    ulServers.Start(Seconds(1.5));
+    dlClients.Start(Seconds(2.0));
+    dlClients.Stop(Seconds(2.6));
+    ulClients.Start(Seconds(3.0));
+    ulClients.Stop(Seconds(3.6));
+    dlServers.Stop(Seconds(simTime));
+    ulServers.Stop(Seconds(simTime));
+
+    FlowMonitorHelper helper6;
+    NodeContainer endpoints;
+    endpoints.Add(host);
+    endpoints.Add(ueNodes);
+    auto monitor6 = helper6.Install(endpoints);
+    auto classifier6 =
+        DynamicCast<Ipv6FlowClassifier>(helper6.GetClassifier6());
+    NS_ABORT_MSG_IF(!classifier6, "IPv6 FlowMonitor classifier not found");
+    Simulator::Stop(Seconds(simTime));
+    Simulator::Run();
+    monitor6->CheckForLostPackets();
+    const auto stats6 = monitor6->GetFlowStats();
+    std::ofstream results("ipv6-flow-summary.csv");
+    NS_ABORT_MSG_IF(!results.is_open(), "Cannot open IPv6 flow output");
+    results << std::setprecision(12)
+            << "ue_id,direction,cell_id,connected,source_ipv6,destination_ipv6,"
+            << "destination_port,offered_packets,tx_packets,rx_packets,"
+            << "app_rx_packets,unreceived_packets,delivery_percent,mean_ip_"
+               "delay_ms\n";
+    uint32_t connectedCount = 0, workingDl = 0, workingUl = 0;
+    uint64_t totalTx = 0, totalRx = 0;
+    bool countersMatch = true;
+    std::cout << "\n=== IPv6 UDP results ===\n";
+    for (uint32_t i = 0; i < ueDevices.GetN(); ++i) {
+      auto rrc = DynamicCast<NrUeNetDevice>(ueDevices.Get(i))->GetRrc();
+      const bool connected = rrc->GetState() == NrUeRrc::CONNECTED_NORMALLY;
+      connectedCount += connected;
+      for (bool dl : {true, false}) {
+        const auto src = dl ? host6 : addresses6[i];
+        const auto dst = dl ? addresses6[i] : host6;
+        const uint16_t port = (dl ? 5000 : 6000) + i;
+        uint64_t tx = 0, rx = 0;
+        Time delay = Seconds(0);
+        for (const auto &[id, stats] : stats6) {
+          const auto tuple = classifier6->FindFlow(id);
+          if (tuple.protocol == 17 && tuple.sourceAddress == src &&
+              tuple.destinationAddress == dst &&
+              tuple.destinationPort == port) {
+            tx += stats.txPackets;
+            rx += stats.rxPackets;
+            delay += stats.delaySum;
+          }
+        }
+        auto server =
+            DynamicCast<UdpServer>((dl ? dlServers : ulServers).Get(i));
+        NS_ABORT_MSG_IF(!server || rx > tx, "Invalid IPv6 flow counters");
+        const uint64_t appRx = server->GetReceived();
+        countersMatch &= (appRx == rx && tx == count);
+        totalTx += tx;
+        totalRx += rx;
+        if (dl) {
+          workingDl += connected && appRx > 0 && appRx == rx;
+        } else {
+          workingUl += connected && appRx > 0 && appRx == rx;
+        }
+        results << i << "," << (dl ? "DL" : "UL") << "," << rrc->GetCellId()
+                << "," << connected << "," << src << "," << dst << "," << port
+                << "," << count << "," << tx << "," << rx << "," << appRx << ","
+                << tx - rx << ",";
+        if (tx) {
+          results << 100.0 * rx / tx;
+        }
+        results << ",";
+        if (rx) {
+          results << delay.GetSeconds() * 1000.0 / rx;
+        }
+        results << "\n";
+        std::cout << "UE " << i << " | " << (dl ? "DL" : "UL")
+                  << " | Cell: " << rrc->GetCellId() << " | Tx: " << tx
+                  << " | Rx: " << rx << " | App Rx: " << appRx << "\n";
+      }
+    }
+    results.close();
+    monitor6->SerializeToXmlFile("ipv6-flowmon.xml", true, true);
+    std::cout << "[IPv6] Connected UEs: " << connectedCount << "/"
+              << ueDevices.GetN() << " | DL working: " << workingDl << "/"
+              << ueDevices.GetN() << " | UL working: " << workingUl << "/"
+              << ueDevices.GetN() << " | Received: " << totalRx << "/"
+              << totalTx
+              << " | Counters match: " << (countersMatch ? "yes" : "no")
+              << "\n";
+    const bool success = countersMatch && connectedCount == ueDevices.GetN() &&
+                         workingDl == ueDevices.GetN() &&
+                         workingUl == ueDevices.GetN();
+    Simulator::Destroy();
+    std::cout << (success ? "IPv6 connectivity validation passed.\n"
+                          : "IPv6 connectivity validation failed; inspect "
+                            "saved results.\n");
+    return success ? 0 : 1;
+  }
 
   // Create the remote host connected to the EPC
   auto [remoteHost, remoteHostAddress] =
