@@ -14,6 +14,7 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <string>
 #include <vector>
 
 using namespace ns3;
@@ -85,6 +86,30 @@ static void RecordSlotUsage(std::ofstream *output, const SfnSf &sfnSf,
           << availableRb << "," << availableSym << "\n";
 }
 
+// Record entry into the initial random-access RRC state. This is a
+// procedure-start marker, not necessarily the exact PRACH transmission time.
+static void RecordAccessState(std::ofstream *output, uint32_t ueId,
+                              uint64_t imsi, uint16_t cellId, uint16_t rnti,
+                              NrUeRrc::State oldState,
+                              NrUeRrc::State newState) {
+  if (newState == NrUeRrc::IDLE_RANDOM_ACCESS) {
+    *output << Simulator::Now().GetSeconds() << "," << ueId << "," << imsi
+            << "," << cellId << "," << rnti << ",random_access_start\n";
+  }
+}
+
+// Record RRC events with their real UE index, IMSI and cell-local RNTI.
+static void RecordAccessEvent(std::ofstream *output, uint32_t ueId,
+                              std::string event, uint64_t imsi,
+                              uint16_t cellId, uint16_t rnti) {
+  *output << Simulator::Now().GetSeconds() << "," << ueId << "," << imsi
+          << "," << cellId << "," << rnti << "," << event << "\n";
+  std::cout << "[ACCESS] UE " << ueId << " | IMSI: " << imsi
+            << " | Cell: " << cellId << " | RNTI: " << rnti
+            << " | " << event << " | Time: "
+            << Simulator::Now().GetSeconds() << " s\n";
+}
+
 int main(int argc, char *argv[]) {
   // Simulation parameters
   uint32_t numUes = 5;
@@ -127,6 +152,7 @@ int main(int argc, char *argv[]) {
 
   // Protocol layer measurement configuration
   bool enableLayerTraces = false;
+  bool enableAccessTraces = false;
 
   // Command-line arguments
   CommandLine cmd(__FILE__);
@@ -171,6 +197,10 @@ int main(int argc, char *argv[]) {
   cmd.AddValue("enableLayerTraces", "Enable MAC and RLC protocol traces",
                enableLayerTraces);
 
+  cmd.AddValue("enableAccessTraces",
+               "Enable RRC access events and MAC/PHY control traces",
+               enableAccessTraces);
+
   cmd.AddValue("bwpSwitchHysteresis",
                "Same-cell BWP switching hysteresis in dB", bwpSwitchHysteresis);
 
@@ -202,11 +232,13 @@ int main(int argc, char *argv[]) {
                     "Saturation requires mixed traffic mode");
     NS_ABORT_MSG_IF(enableMobility,
                     "Use stationary UEs for controlled saturation");
-    NS_ABORT_MSG_IF(videoBwp != webBwp, "Saturation requires a shared BWP");
+    NS_ABORT_MSG_IF(videoBwp != webBwp,
+                    "Saturation requires a shared BWP");
     NS_ABORT_MSG_IF(!std::isfinite(saturationRateMbps) ||
                         saturationRateMbps <= 0.0,
                     "Saturation rate must be finite and positive");
-    NS_ABORT_MSG_IF(simTime < 3.0, "Saturation requires simTime >= 3 seconds");
+    NS_ABORT_MSG_IF(simTime < 3.0,
+                    "Saturation requires simTime >= 3 seconds");
   }
 
   // Reproducible random number generation
@@ -545,6 +577,40 @@ int main(int argc, char *argv[]) {
     }
   }
 
+  // Connect access traces before attachment so initial access is captured.
+  std::ofstream accessFile;
+  if (enableAccessTraces) {
+    accessFile.open("random-access-events.csv");
+    NS_ABORT_MSG_IF(!accessFile.is_open(), "Cannot open random access trace");
+    accessFile << std::setprecision(12);
+    accessFile << "time_s,ue_id,imsi,cell_id,rnti,event\n";
+
+    for (uint32_t i = 0; i < ueDevices.GetN(); ++i) {
+      auto ue = DynamicCast<NrUeNetDevice>(ueDevices.Get(i));
+      auto rrc = ue->GetRrc();
+      bool stateOk = rrc->TraceConnectWithoutContext(
+          "StateTransition", MakeBoundCallback(&RecordAccessState, &accessFile, i));
+      bool successOk = rrc->TraceConnectWithoutContext(
+          "RandomAccessSuccessful", MakeBoundCallback(&RecordAccessEvent,
+              &accessFile, i, std::string("random_access_success")));
+      bool errorOk = rrc->TraceConnectWithoutContext(
+          "RandomAccessError", MakeBoundCallback(&RecordAccessEvent,
+              &accessFile, i, std::string("random_access_error")));
+      bool connectionOk = rrc->TraceConnectWithoutContext(
+          "ConnectionEstablished", MakeBoundCallback(&RecordAccessEvent,
+              &accessFile, i, std::string("connection_established")));
+      NS_ABORT_MSG_IF(!stateOk || !successOk || !errorOk || !connectionOk,
+                      "Failed to connect RRC access traces");
+    }
+
+    // Native NR trace helpers log message types at both endpoints.
+    nrHelper->EnableGnbPhyCtrlMsgsTraces();
+    nrHelper->EnableUePhyCtrlMsgsTraces();
+    nrHelper->EnableGnbMacCtrlMsgsTraces();
+    nrHelper->EnableUeMacCtrlMsgsTraces();
+    std::cout << "[TRACE] Random access and control message traces enabled\n";
+  }
+
   nrHelper->AttachToClosestGnb(ueDevices, gnbDevices);
 
   // =====================================================
@@ -752,8 +818,8 @@ int main(int argc, char *argv[]) {
       ApplicationContainer loadRxApps;
 
       const uint32_t loadPacketSize = 1200;
-      Time loadInterval =
-          Seconds(loadPacketSize * 8.0 / (saturationRateMbps * 1e6));
+      Time loadInterval = Seconds(loadPacketSize * 8.0 /
+                                  (saturationRateMbps * 1e6));
       NS_ABORT_MSG_IF(loadInterval.IsZero(), "Load interval is too small");
 
       for (uint32_t i : {0u, 2u}) {
@@ -768,8 +834,8 @@ int main(int argc, char *argv[]) {
         sender.SetAttribute("Interval", TimeValue(loadInterval));
         loadTxApps.Add(sender.Install(remoteHost));
 
-        std::cout << "[SATURATION] UE " << i << " | "
-                  << (i == 0 ? "GBR" : "Non-GBR")
+        std::cout << "[SATURATION] UE " << i
+                  << " | " << (i == 0 ? "GBR" : "Non-GBR")
                   << " | Offered load: " << saturationRateMbps << " Mbps"
                   << " | Port: " << port << "\n";
       }
@@ -961,10 +1027,11 @@ int main(int argc, char *argv[]) {
     std::cout << "\nTraffic type: " << trafficType << "\n";
 
     if (enableMixedTraffic) {
-      double trafficDuration = (trafficType == "Saturation GBR" ||
-                                trafficType == "Saturation Non-GBR")
-                                   ? simTime - 1.0
-                                   : simTime - 0.5;
+      double trafficDuration =
+          (trafficType == "Saturation GBR" ||
+           trafficType == "Saturation Non-GBR")
+              ? simTime - 1.0
+              : simTime - 0.5;
 
       double throughputMbps = stats.rxBytes * 8.0 / trafficDuration / 1e6;
 
@@ -1042,6 +1109,10 @@ int main(int argc, char *argv[]) {
   }
 
   Simulator::Destroy();
+
+  if (accessFile.is_open()) {
+    accessFile.close();
+  }
 
   if (slotUsageFile.is_open()) {
     slotUsageFile.close();
