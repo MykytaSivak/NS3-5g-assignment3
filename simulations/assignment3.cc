@@ -6,6 +6,8 @@
 #include "ns3/mobility-module.h"
 #include "ns3/network-module.h"
 #include "ns3/nr-module.h"
+#include "ns3/traffic-generator-helper.h"
+#include "ns3/traffic-generator-ngmn-video.h"
 
 #include <cmath>
 #include <fstream>
@@ -88,6 +90,15 @@ int main(int argc, char *argv[]) {
   uint32_t numerologyBwp0 = 2;
   uint32_t numerologyBwp1 = 3;
 
+  // Application traffic configuration
+  bool enableMixedTraffic = false;
+
+  uint32_t videoBwp = 0;
+  uint32_t webBwp = 1;
+
+  uint64_t videoGbr = 100000;
+  uint64_t videoMbr = 1000000;
+
   // Command-line arguments
   CommandLine cmd(__FILE__);
 
@@ -117,7 +128,30 @@ int main(int argc, char *argv[]) {
   cmd.AddValue("handoverTttMs", "Handover time to trigger in milliseconds",
                handoverTttMs);
 
+  cmd.AddValue("enableMixedTraffic", "Enable video streaming and HTTP traffic",
+               enableMixedTraffic);
+
+  cmd.AddValue("videoBwp", "Bandwidth part for video traffic", videoBwp);
+
+  cmd.AddValue("webBwp", "Bandwidth part for web traffic", webBwp);
+
+  cmd.AddValue("videoGbr", "Video guaranteed bit rate in bit/s", videoGbr);
+
+  cmd.AddValue("videoMbr", "Video maximum bit rate in bit/s", videoMbr);
+
   cmd.Parse(argc, argv);
+
+  if (enableMixedTraffic) {
+    NS_ABORT_MSG_IF(numUes != 5, "Mixed traffic requires exactly five UEs");
+
+    NS_ABORT_MSG_IF(videoBwp > 1 || webBwp > 1, "Invalid bandwidth part index");
+
+    NS_ABORT_MSG_IF(videoGbr == 0 || videoMbr < videoGbr,
+                    "Invalid video bit rate configuration");
+
+    NS_ABORT_MSG_IF(simTime < 2.0,
+                    "Mixed traffic requires simTime >= 2 seconds");
+  }
 
   // Reproducible random number generation
   RngSeedManager::SetSeed(1);
@@ -219,6 +253,28 @@ int main(int argc, char *argv[]) {
 
   nrHelper->SetEpcHelper(epcHelper);
   nrHelper->SetBeamformingHelper(beamformingHelper);
+
+  // Configure QoS-aware scheduling
+  if (enableMixedTraffic) {
+    nrHelper->SetSchedulerTypeId(NrMacSchedulerOfdmaQos::GetTypeId());
+
+    nrHelper->SetSchedulerAttribute(
+        "SchedLcAlgorithmType", TypeIdValue(NrMacSchedulerLcQos::GetTypeId()));
+
+    // GBR buffered video streaming
+    nrHelper->SetGnbBwpManagerAlgorithmAttribute("GBR_NON_CONV_VIDEO",
+                                                 UintegerValue(videoBwp));
+
+    nrHelper->SetUeBwpManagerAlgorithmAttribute("GBR_NON_CONV_VIDEO",
+                                                UintegerValue(videoBwp));
+
+    // Non-GBR web browsing
+    nrHelper->SetGnbBwpManagerAlgorithmAttribute("NGBR_VIDEO_TCP_DEFAULT",
+                                                 UintegerValue(webBwp));
+
+    nrHelper->SetUeBwpManagerAlgorithmAttribute("NGBR_VIDEO_TCP_DEFAULT",
+                                                UintegerValue(webBwp));
+  }
 
   if (enableMobility) {
     nrHelper->SetHandoverAlgorithmType("ns3::NrA3RsrpHandoverAlgorithm");
@@ -415,42 +471,160 @@ int main(int argc, char *argv[]) {
   // Baseline UDP traffic
   // =====================================================
 
-  NS_ABORT_MSG_IF(simTime < 1.0,
-                  "Baseline traffic test requires simTime >= 1 second");
+  if (!enableMixedTraffic) {
 
-  uint32_t packetSize = 1000;
-  uint32_t maxPackets = enableMobility ? 1000000 : 50;
-  Time packetInterval = MilliSeconds(10);
+    NS_ABORT_MSG_IF(simTime < 1.0,
+                    "Baseline traffic test requires simTime >= 1 second");
 
-  ApplicationContainer serverApps;
-  ApplicationContainer clientApps;
+    uint32_t packetSize = 1000;
+    uint32_t maxPackets = enableMobility ? 1000000 : 50;
+    Time packetInterval = MilliSeconds(10);
 
-  // Create one downlink UDP flow for each UE
-  for (uint32_t i = 0; i < ueNodes.GetN(); ++i) {
-    uint16_t port = 5000 + i;
+    ApplicationContainer serverApps;
+    ApplicationContainer clientApps;
 
-    // UDP receiver installed on the UE
-    UdpServerHelper server(port);
-    serverApps.Add(server.Install(ueNodes.Get(i)));
+    // Create one downlink UDP flow for each UE
+    for (uint32_t i = 0; i < ueNodes.GetN(); ++i) {
+      uint16_t port = 5000 + i;
 
-    // UDP transmitter installed on the remote host
-    UdpClientHelper client(ueInterfaces.GetAddress(i), port);
+      // UDP receiver installed on the UE
+      UdpServerHelper server(port);
+      serverApps.Add(server.Install(ueNodes.Get(i)));
 
-    client.SetAttribute("PacketSize", UintegerValue(packetSize));
+      // UDP transmitter installed on the remote host
+      UdpClientHelper client(ueInterfaces.GetAddress(i), port);
 
-    client.SetAttribute("MaxPackets", UintegerValue(maxPackets));
+      client.SetAttribute("PacketSize", UintegerValue(packetSize));
 
-    client.SetAttribute("Interval", TimeValue(packetInterval));
+      client.SetAttribute("MaxPackets", UintegerValue(maxPackets));
 
-    clientApps.Add(client.Install(remoteHost));
+      client.SetAttribute("Interval", TimeValue(packetInterval));
+
+      clientApps.Add(client.Install(remoteHost));
+    }
+
+    // Start receivers before transmitters
+    serverApps.Start(Seconds(0.1));
+    clientApps.Start(Seconds(0.2));
+
+    clientApps.Stop(Seconds(enableMobility ? simTime - 0.2 : 0.8));
+    serverApps.Stop(Seconds(simTime));
   }
 
-  // Start receivers before transmitters
-  serverApps.Start(Seconds(0.1));
-  clientApps.Start(Seconds(0.2));
+  else {
+    // =================================================
+    // Mixed application traffic
+    // =================================================
 
-  clientApps.Stop(Seconds(enableMobility ? simTime - 0.2 : 0.8));
-  serverApps.Stop(Seconds(simTime));
+    const uint16_t httpPort = 80;
+
+    ApplicationContainer videoTxApps;
+    ApplicationContainer videoRxApps;
+
+    std::cout << "\n=== Mixed Traffic Configuration ===\n";
+
+    // -------------------------------------------------
+    // Video streaming: UE 0 and UE 1
+    // -------------------------------------------------
+
+    for (uint32_t i = 0; i < 2; ++i) {
+      uint16_t port = 6000 + i;
+
+      InetSocketAddress destination(ueInterfaces.GetAddress(i), port);
+
+      // Install video traffic generator on remote host
+      TrafficGeneratorHelper videoGenerator(
+          "ns3::UdpSocketFactory", destination,
+          TrafficGeneratorNgmnVideo::GetTypeId());
+
+      videoTxApps.Add(videoGenerator.Install(remoteHost));
+
+      // Install video receiver on UE
+      PacketSinkHelper videoSink(
+          "ns3::UdpSocketFactory",
+          InetSocketAddress(Ipv4Address::GetAny(), port));
+
+      videoRxApps.Add(videoSink.Install(ueNodes.Get(i)));
+
+      // Configure guaranteed and maximum bit rates
+      NrGbrQosInformation qosInfo;
+      qosInfo.gbrDl = videoGbr;
+      qosInfo.mbrDl = videoMbr;
+
+      NrQosFlow videoFlow(NrQosFlow::GBR_NON_CONV_VIDEO, qosInfo);
+
+      // Classify video traffic by destination port
+      Ptr<NrQosRule> videoRule = Create<NrQosRule>();
+
+      NrQosRule::PacketFilter videoFilter;
+
+      videoFilter.direction = NrQosRule::DOWNLINK;
+      videoFilter.localPortStart = port;
+      videoFilter.localPortEnd = port;
+
+      videoRule->Add(videoFilter);
+
+      nrHelper->ActivateDedicatedQosFlow(ueDevices.Get(i), videoFlow,
+                                         videoRule);
+
+      std::cout << "UE " << i << " | Video streaming"
+                << " | GBR"
+                << " | BWP " << videoBwp << " | Port " << port << "\n";
+    }
+
+    // -------------------------------------------------
+    // Web browsing: UE 2, UE 3 and UE 4
+    // -------------------------------------------------
+
+    InetSocketAddress httpAddress(remoteHostAddress, httpPort);
+
+    ThreeGppHttpServerHelper httpServerHelper(httpAddress);
+
+    ApplicationContainer httpServerApps = httpServerHelper.Install(remoteHost);
+
+    ThreeGppHttpClientHelper httpClientHelper(httpAddress);
+
+    ApplicationContainer httpClientApps;
+
+    for (uint32_t i = 2; i < ueNodes.GetN(); ++i) {
+      httpClientApps.Add(httpClientHelper.Install(ueNodes.Get(i)));
+
+      // Non-guaranteed bit rate QoS flow
+      NrQosFlow webFlow(NrQosFlow::NGBR_VIDEO_TCP_DEFAULT);
+
+      Ptr<NrQosRule> webRule = Create<NrQosRule>();
+
+      NrQosRule::PacketFilter webFilter;
+
+      webFilter.direction = NrQosRule::BIDIRECTIONAL;
+      webFilter.remotePortStart = httpPort;
+      webFilter.remotePortEnd = httpPort;
+
+      webRule->Add(webFilter);
+
+      nrHelper->ActivateDedicatedQosFlow(ueDevices.Get(i), webFlow, webRule);
+
+      std::cout << "UE " << i << " | HTTP web browsing"
+                << " | Non-GBR"
+                << " | BWP " << webBwp << " | Port " << httpPort << "\n";
+    }
+
+    // -------------------------------------------------
+    // Application scheduling
+    // -------------------------------------------------
+
+    videoRxApps.Start(Seconds(0.1));
+    httpServerApps.Start(Seconds(0.1));
+
+    videoTxApps.Start(Seconds(0.5));
+    httpClientApps.Start(Seconds(0.5));
+
+    videoTxApps.Stop(Seconds(simTime - 0.2));
+    httpClientApps.Stop(Seconds(simTime - 0.2));
+
+    videoRxApps.Stop(Seconds(simTime));
+    httpServerApps.Stop(Seconds(simTime));
+  }
 
   // Install FlowMonitor on communication endpoints
   FlowMonitorHelper flowMonitorHelper;
@@ -564,19 +738,56 @@ int main(int argc, char *argv[]) {
 
   auto flowStats = monitor->GetFlowStats();
 
-  std::cout << "\n=== UDP Performance Results ===\n";
+  std::cout << "\n=== Downlink Performance Results ===\n";
 
   for (const auto &[flowId, stats] : flowStats) {
     auto tuple = classifier->FindFlow(flowId);
 
-    // Include only our UDP test flows
-    if (tuple.protocol != 17 || tuple.sourceAddress != remoteHostAddress ||
-        tuple.destinationPort < 5000 ||
-        tuple.destinationPort >= 5000 + ueNodes.GetN()) {
+    // Analyze downlink traffic from the remote server
+    if (tuple.sourceAddress != remoteHostAddress) {
       continue;
     }
 
-    uint32_t ueId = tuple.destinationPort - 5000;
+    uint32_t ueId = ueNodes.GetN();
+
+    // Identify the receiving UE using its IP address
+    for (uint32_t i = 0; i < ueInterfaces.GetN(); ++i) {
+      if (tuple.destinationAddress == ueInterfaces.GetAddress(i)) {
+        ueId = i;
+        break;
+      }
+    }
+
+    if (ueId == ueNodes.GetN()) {
+      continue;
+    }
+
+    std::string trafficType = "Baseline UDP";
+
+    if (enableMixedTraffic) {
+      if (tuple.protocol == 17 && ueId < 2 &&
+          tuple.destinationPort == 6000 + ueId) {
+        trafficType = "Video GBR";
+      } else if (tuple.protocol == 6 && ueId >= 2 && tuple.sourcePort == 80) {
+        trafficType = "HTTP Non-GBR";
+      } else {
+        continue;
+      }
+    } else {
+      if (tuple.protocol != 17 || tuple.destinationPort != 5000 + ueId) {
+        continue;
+      }
+    }
+
+    std::cout << "\nTraffic type: " << trafficType << "\n";
+
+    if (enableMixedTraffic) {
+      double trafficDuration = simTime - 0.7;
+
+      double throughputMbps = stats.rxBytes * 8.0 / trafficDuration / 1e6;
+
+      std::cout << "IP throughput: " << throughputMbps << " Mbps\n";
+    }
 
     double lossPercent = 0.0;
 
@@ -607,9 +818,11 @@ int main(int argc, char *argv[]) {
   }
 
   // Save detailed flow statistics
-  monitor->SerializeToXmlFile(enableMobility ? "mobility-flowmon.xml"
-                                             : "baseline-flowmon.xml",
-                              true, true);
+  monitor->SerializeToXmlFile(
+      enableMixedTraffic
+          ? "mixed-flowmon.xml"
+          : (enableMobility ? "mobility-flowmon.xml" : "baseline-flowmon.xml"),
+      true, true);
   Simulator::Destroy();
 
   if (enableMobility) {
