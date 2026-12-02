@@ -13,7 +13,11 @@
 #include "ns3/spectrum-channel.h"
 #include "ns3/three-gpp-propagation-loss-model.h"
 #include "ns3/traffic-generator-helper.h"
+#include "ns3/traffic-generator-ngmn-ftp-multi.h"
+#include "ns3/traffic-generator-ngmn-gaming.h"
 #include "ns3/traffic-generator-ngmn-video.h"
+#include "ns3/traffic-generator-ngmn-voip.h"
+#include "ns3/traffic-generator.h"
 
 #include <cmath>
 #include <fstream>
@@ -114,6 +118,98 @@ static void RecordAccessEvent(std::ofstream *output, uint32_t ueId,
             << " | Time: " << Simulator::Now().GetSeconds() << " s\n";
 }
 
+// A project-local, simplified NGMN-inspired web workload. A page is a main
+// object plus embedded objects, transferred as a paced byte burst over the
+// configured transport (TCP by default; UDP is a synthetic fallback).
+// This models page transfers and reading pauses, not HTTP requests/parsing.
+namespace ns3 {
+class TrafficGeneratorNgmnWeb : public TrafficGenerator {
+public:
+  struct Page {
+    double start;
+    uint32_t mainBytes;
+    uint32_t objects;
+    uint32_t embeddedBytes;
+    double completed = -1.0;
+    double readingSeconds = -1.0;
+  };
+
+  static TypeId GetTypeId() {
+    static TypeId tid =
+        TypeId("ns3::TrafficGeneratorNgmnWeb")
+            .SetParent<TrafficGenerator>()
+            .SetGroupName("Applications")
+            .AddConstructor<TrafficGeneratorNgmnWeb>()
+            .AddAttribute("Remote", "Destination address", AddressValue(),
+                          MakeAddressAccessor(&TrafficGenerator::SetRemote),
+                          MakeAddressChecker())
+            .AddAttribute("Protocol", "Transport socket factory",
+                          TypeIdValue(TcpSocketFactory::GetTypeId()),
+                          MakeTypeIdAccessor(&TrafficGenerator::SetProtocol),
+                          MakeTypeIdChecker());
+    return tid;
+  }
+
+  TrafficGeneratorNgmnWeb() {
+    m_random = CreateObject<UniformRandomVariable>();
+    // Explicit, isolated stream; RNG seed and run still select the realization.
+    m_random->SetStream(9000);
+  }
+
+  const std::vector<Page> &GetPages() const { return m_pages; }
+
+private:
+  void StartApplication() override {
+    m_running = true;
+    BeginPage();
+  }
+
+  void StopApplication() override {
+    m_running = false;
+    m_nextPage.Cancel();
+    TrafficGenerator::StopApplication();
+  }
+
+  void BeginPage() {
+    if (m_running) {
+      SendPacketBurst();
+    }
+  }
+
+  void GenerateNextPacketBurstSize() override {
+    Page page{Simulator::Now().GetSeconds(), m_random->GetInteger(10000, 30000),
+              m_random->GetInteger(2, 6), 0};
+    for (uint32_t j = 0; j < page.objects; ++j) {
+      page.embeddedBytes += m_random->GetInteger(2000, 12000);
+    }
+    m_pages.push_back(page);
+    SetPacketBurstSizeInBytes(page.mainBytes + page.embeddedBytes);
+  }
+
+  uint32_t GetNextPacketSize() const override { return 1000; }
+  Time GetNextPacketTime() const override { return MilliSeconds(1); }
+
+  void PacketBurstSent() override {
+    NS_ABORT_MSG_IF(m_pages.empty(),
+                    "Web burst completed without a page record");
+    auto &page = m_pages.back();
+    page.completed = Simulator::Now().GetSeconds();
+    if (m_running) {
+      page.readingSeconds = m_random->GetValue(1.0, 3.0);
+      m_nextPage =
+          Simulator::Schedule(Seconds(page.readingSeconds),
+                              &TrafficGeneratorNgmnWeb::BeginPage, this);
+    }
+  }
+
+  Ptr<UniformRandomVariable> m_random;
+  std::vector<Page> m_pages;
+  EventId m_nextPage;
+  bool m_running = false;
+};
+NS_OBJECT_ENSURE_REGISTERED(TrafficGeneratorNgmnWeb);
+} // namespace ns3
+
 int main(int argc, char *argv[]) {
   // Simulation parameters
   uint32_t numUes = 5;
@@ -134,6 +230,9 @@ int main(int argc, char *argv[]) {
   // Separate bonus mode: seven sites, three directional cells per site.
   bool enableSectors = false;
   bool enableIpv6 = false;
+  bool enableTrafficGenerators = false;
+  double webStart = 1.0;
+  std::string webTransport = "TCP";
 
   // NR radio parameters
   double centralFrequency = 28e9;
@@ -184,6 +283,13 @@ int main(int argc, char *argv[]) {
   // Command-line arguments
   CommandLine cmd(__FILE__);
 
+  cmd.AddValue("enableTrafficGenerators",
+               "Run native NGMN and custom web generators",
+               enableTrafficGenerators);
+  cmd.AddValue("webStart", "Custom web generator start time in seconds",
+               webStart);
+  cmd.AddValue("webTransport", "Custom web generator transport (TCP or UDP)",
+               webTransport);
   cmd.AddValue("enableIpv6", "Run stationary bidirectional IPv6 UDP validation",
                enableIpv6);
   cmd.AddValue("numUes", "Number of user devices", numUes);
@@ -272,6 +378,23 @@ int main(int argc, char *argv[]) {
   cmd.AddValue("remHeight", "REM receiver height in meters", remHeight);
 
   cmd.Parse(argc, argv);
+
+  if (enableTrafficGenerators) {
+    NS_ABORT_MSG_IF(
+        numUes != 5 || !std::isfinite(simTime) || simTime < 5.0,
+        "Traffic generator mode requires five UEs and simTime >= 5 s");
+    NS_ABORT_MSG_IF(!std::isfinite(webStart) || webStart < 0.2 ||
+                        webStart >= simTime - 1.0,
+                    "webStart must be at least 0.2 s and before source stop");
+    NS_ABORT_MSG_IF(webTransport != "TCP" && webTransport != "UDP",
+                    "webTransport must be TCP or UDP");
+    NS_ABORT_MSG_IF(enableIpv6 || enableSectors || enableMobility ||
+                        enableMixedTraffic || enableSaturation || enableRem ||
+                        buildingAware || enableAccessTraces ||
+                        enableLayerTraces || enableDelayTraces,
+                    "Traffic generator mode is a separate stationary IPv4 "
+                    "experiment; PCAP is supported");
+  }
 
   if (enableIpv6) {
     NS_ABORT_MSG_IF(
@@ -1230,6 +1353,170 @@ int main(int argc, char *argv[]) {
            << enableObstacles << "," << rngSeed << "," << rngRun << "\n";
     std::cout << "\nREM generation completed successfully.\n";
     return 0;
+  }
+
+  // =====================================================
+  // Bonus: native NGMN generators plus custom web generator
+  // =====================================================
+  if (enableTrafficGenerators) {
+    const std::vector<std::string> names = {
+        "NGMN_WEB", "NGMN_FTP", "NGMN_VIDEO", "NGMN_GAMING", "NGMN_VOIP"};
+    const std::vector<TypeId> types = {
+        TrafficGeneratorNgmnWeb::GetTypeId(),
+        TrafficGeneratorNgmnFtpMulti::GetTypeId(),
+        TrafficGeneratorNgmnVideo::GetTypeId(),
+        TrafficGeneratorNgmnGaming::GetTypeId(),
+        TrafficGeneratorNgmnVoip::GetTypeId()};
+    const std::vector<double> startTimes = {webStart, 1.0, 1.0, 1.0, 1.0};
+    const std::vector<std::string> transports = {webTransport, "TCP", "UDP",
+                                                 "UDP", "UDP"};
+    const double stop = simTime - 1.0;
+    ApplicationContainer sources, sinks;
+    std::vector<Ptr<TrafficGenerator>> generators;
+    std::vector<Ptr<PacketSink>> receivers;
+    std::cout << "\n=== Extended traffic-generator configuration ===\n";
+    for (uint32_t i = 0; i < ueDevices.GetN(); ++i) {
+      const uint16_t port = 8000 + i;
+      const std::string protocol = transports.at(i) == "TCP"
+                                       ? "ns3::TcpSocketFactory"
+                                       : "ns3::UdpSocketFactory";
+      TrafficGeneratorHelper helper(
+          protocol, InetSocketAddress(ueInterfaces.GetAddress(i), port),
+          types.at(i));
+      if (i == 3) {
+        helper.SetAttribute("IsDownlink", BooleanValue(true));
+      }
+      // All four native generators retain their default workload parameters.
+      auto source = helper.Install(remoteHost);
+      auto generator = DynamicCast<TrafficGenerator>(source.Get(0));
+      NS_ABORT_MSG_IF(!generator, "Traffic generator installation failed");
+      sources.Add(source);
+      source.Start(Seconds(startTimes.at(i)));
+      generators.push_back(generator);
+      PacketSinkHelper sink(protocol,
+                            InetSocketAddress(Ipv4Address::GetAny(), port));
+      auto receiver = sink.Install(ueNodes.Get(i));
+      auto packetSink = DynamicCast<PacketSink>(receiver.Get(0));
+      NS_ABORT_MSG_IF(!packetSink, "Packet sink installation failed");
+      sinks.Add(receiver);
+      receivers.push_back(packetSink);
+      std::cout << "UE " << i << " | " << names[i] << " | " << transports.at(i)
+                << " | Port " << port << " | " << ueInterfaces.GetAddress(i)
+                << " | Start: " << startTimes.at(i) << " s\n";
+    }
+    sinks.Start(Seconds(0.1));
+    sources.Stop(Seconds(stop));
+    sinks.Stop(Seconds(simTime));
+
+    FlowMonitorHelper helper;
+    NodeContainer endpoints;
+    endpoints.Add(remoteHost);
+    endpoints.Add(ueNodes);
+    auto flowMonitor = helper.Install(endpoints);
+    auto classifier = DynamicCast<Ipv4FlowClassifier>(helper.GetClassifier());
+    NS_ABORT_MSG_IF(!classifier, "IPv4 classifier missing");
+    std::ofstream series("traffic-generator-timeseries.csv");
+    NS_ABORT_MSG_IF(!series, "Cannot write traffic time series");
+    series << std::setprecision(12)
+           << "time_s,ue_id,traffic_type,tx_app_bytes,rx_app_bytes\n";
+    auto sample = [&]() {
+      for (uint32_t i = 0; i < generators.size(); ++i) {
+        series << Simulator::Now().GetSeconds() << "," << i << "," << names[i]
+               << "," << generators[i]->GetTotalBytes() << ","
+               << receivers[i]->GetTotalRx() << "\n";
+      }
+    };
+    // Sample cumulative application bytes at fixed intervals, including drain.
+    for (Time t = Seconds(0.1); t < Seconds(simTime); t += MilliSeconds(100)) {
+      Simulator::Schedule(t, sample);
+    }
+    Simulator::Stop(Seconds(simTime));
+    Simulator::Run();
+    sample();
+    series.close();
+    flowMonitor->CheckForLostPackets();
+    const auto stats = flowMonitor->GetFlowStats();
+    std::ofstream summary("traffic-generator-summary.csv");
+    NS_ABORT_MSG_IF(!summary, "Cannot write traffic summary");
+    summary
+        << std::setprecision(12)
+        << "ue_id,traffic_type,transport,cell_id,connected,destination_port,"
+        << "start_s,source_stop_s,end_s,tx_app_bytes,rx_app_bytes,app_rx_mbps,"
+        << "ip_tx_packets,ip_rx_packets,ip_unreceived_packets,mean_ip_delay_"
+           "ms\n";
+    uint32_t working = 0;
+    for (uint32_t i = 0; i < generators.size(); ++i) {
+      const auto rrc = DynamicCast<NrUeNetDevice>(ueDevices.Get(i))->GetRrc();
+      const bool connected = rrc->GetState() == NrUeRrc::CONNECTED_NORMALLY;
+      uint64_t tx = 0, rx = 0;
+      Time delay = Seconds(0);
+      for (const auto &[id, flow] : stats) {
+        const auto tuple = classifier->FindFlow(id);
+        if (tuple.sourceAddress == remoteHostAddress &&
+            tuple.destinationAddress == ueInterfaces.GetAddress(i) &&
+            tuple.destinationPort == 8000 + i &&
+            tuple.protocol == (transports.at(i) == "TCP" ? 6 : 17)) {
+          tx += flow.txPackets;
+          rx += flow.rxPackets;
+          delay += flow.delaySum;
+        }
+      }
+      const auto sent = generators[i]->GetTotalBytes();
+      const auto received = receivers[i]->GetTotalRx();
+      NS_ABORT_MSG_IF(rx > tx, "Invalid IP packet counts");
+      const double mbps = received * 8.0 / ((simTime - startTimes.at(i)) * 1e6);
+      working += connected && sent > 0 && received > 0 && rx > 0;
+      summary << i << "," << names[i] << "," << transports.at(i) << ","
+              << rrc->GetCellId() << "," << connected << "," << 8000 + i << ","
+              << startTimes.at(i) << "," << stop << "," << simTime << ","
+              << sent << "," << received << "," << mbps << "," << tx << ","
+              << rx << "," << tx - rx << ",";
+      if (rx) {
+        summary << delay.GetSeconds() * 1000.0 / rx;
+      }
+      summary << "\n";
+      std::cout << "[TRAFFIC] UE " << i << " | " << names[i]
+                << " | App TX bytes: " << sent
+                << " | App RX bytes: " << received << " | RX Mbps: " << mbps
+                << " | IP TX/RX: " << tx << "/" << rx
+                << " | Connected: " << connected << "\n";
+    }
+    summary.close();
+    auto web = DynamicCast<TrafficGeneratorNgmnWeb>(generators.at(0));
+    NS_ABORT_MSG_IF(!web, "Custom web generator missing");
+    std::ofstream pages("web-page-bursts.csv");
+    NS_ABORT_MSG_IF(!pages, "Cannot write web page records");
+    pages
+        << std::setprecision(12)
+        << "page_id,start_s,main_object_bytes,embedded_objects,embedded_bytes,"
+        << "page_bytes,send_complete_s,reading_pause_s\n";
+    uint32_t pageId = 0, completed = 0;
+    for (const auto &page : web->GetPages()) {
+      pages << ++pageId << "," << page.start << "," << page.mainBytes << ","
+            << page.objects << "," << page.embeddedBytes << ","
+            << page.mainBytes + page.embeddedBytes << ",";
+      if (page.completed >= 0.0) {
+        pages << page.completed;
+        ++completed;
+      }
+      pages << ",";
+      if (page.readingSeconds >= 0.0) {
+        pages << page.readingSeconds;
+      }
+      pages << "\n";
+    }
+    pages.close();
+    flowMonitor->SerializeToXmlFile("traffic-generator-flowmon.xml", true,
+                                    true);
+    const bool success = working == names.size() && completed > 0;
+    std::cout << "[TRAFFIC] Working generators: " << working << "/"
+              << names.size() << " | Web pages generated: " << pageId
+              << " | Web page bursts sent: " << completed << "\n";
+    Simulator::Destroy();
+    std::cout << (success ? "Traffic-generator validation passed.\n"
+                          : "Traffic-generator validation incomplete; inspect "
+                            "saved results.\n");
+    return success ? 0 : 1;
   }
 
   // =====================================================
