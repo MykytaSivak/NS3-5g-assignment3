@@ -35,7 +35,7 @@ for ue_id, group in events.groupby('ue_id', sort=True):
         if event.event == 'random_access_start':
             start = event.time_s
             attempts += 1
-        elif event.event == 'random_access_failure':
+        elif event.event in ('random_access_error', 'random_access_failure'):
             failures += 1
             start = None
         elif event.event == 'random_access_success':

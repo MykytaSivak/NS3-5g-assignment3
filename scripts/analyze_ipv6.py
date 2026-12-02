@@ -49,7 +49,8 @@ def require(condition, message):
 
 
 def analyze(folder):
-    addresses = pd.read_csv(folder/'ipv6-addresses.csv').set_index('ue_id', verify_integrity=True)
+    addresses = pd.read_csv(folder/'ipv6-addresses.csv').set_index('ue_id')
+    require(addresses.index.is_unique, 'Duplicate UE address records')
     flows = pd.read_csv(folder/'ipv6-flow-summary.csv')
     require(set(addresses.index) == set(range(5)), 'Expected five UE addresses')
     for col in ('ue_ipv6', 'remote_ipv6', 'gateway_ipv6'):
