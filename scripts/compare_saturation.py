@@ -91,10 +91,16 @@ def main():
         fig, ax = plt.subplots()
         ax.set(title=title, xlabel="Offered UDP load per UE (Mbps)", ylabel=ylabel)
         ax.set_xticks(x)
-        ax.set_ylim(bottom=0, top=100 if percent else None)
+        if percent:
+            ax.set_ylim(0, 100)
         return fig, ax
 
     def save(fig, ax, name):
+        # Set the lower bound after plotting so non-percentage axes autoscale.
+        if ax.get_autoscaley_on():
+            ax.relim()
+            ax.autoscale_view()
+            ax.set_ylim(bottom=0)
         ax.legend(loc="best")
         fig.tight_layout()
         for ext in ("png", "pdf"):
